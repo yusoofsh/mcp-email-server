@@ -6,6 +6,7 @@ consent, grant persistence and opaque-token lifecycles. No password grant exists
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import html
 import re
@@ -207,6 +208,12 @@ including sending mail and returning attachments, subject to your email policies
             return HTMLResponse(
                 "Authorization expired. Start a new connection.", status_code=400, headers=NO_STORE
             )
+        # An authentication proxy in front of this server already authenticated
+        # the browser, so its verified assertion replaces the password form.
+        if self.config.edge_identity is not None:
+            subject = await asyncio.to_thread(self.config.edge_identity.subject, request.headers)
+            if subject:
+                return self._issue_code(ticket, pending)
         csrf, browser = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         pending.update(csrf_hash=digest(csrf), browser_hash=digest(browser))
         self.store.put("pending", digest(ticket), pending, pending["expires_at"])
@@ -275,6 +282,11 @@ including sending mail and returning attachments, subject to your email policies
             return response
         if not self.store.pop("pending", digest(ticket)):
             return JSONResponse({"error": "authorization_already_used"}, status_code=400, headers=NO_STORE)
+        return self._issue_code(ticket, pending)
+
+    def _issue_code(self, ticket: str, pending: dict) -> RedirectResponse:
+        """Mint the authorization code and hand it to the client's callback."""
+        params = AuthorizationParams.model_validate(pending["params"])
         code = secrets.token_urlsafe(32)
         grant = {
             "client_id": pending["client_id"],

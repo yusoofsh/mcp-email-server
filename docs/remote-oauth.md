@@ -49,6 +49,30 @@ embedded credentials, fragments, or unsafe schemes such as `javascript:` and `fi
 If you prefer an operator allowlist, use the exact callback URL(s) as a comma-separated
 list instead. ChatGPT's callback URL can vary by installation; do not use a placeholder.
 
+### Trusting an edge identity
+
+If an authentication proxy in front of this server already authenticates the browser
+(Cloudflare Access today), the consent step can trust its signed assertion instead of
+the login form:
+
+```env
+MCP_AUTH_EDGE_IDENTITY=cloudflare-access
+MCP_AUTH_EDGE_TEAM_DOMAIN=example.cloudflareaccess.com
+MCP_AUTH_EDGE_AUDIENCE=<Access application AUD>
+```
+
+A `/login` request carrying a valid `Cf-Access-Jwt-Assertion` is approved immediately,
+with the `email` claim (or `sub`, or `common_name` for a service token) as the operator
+identity. The signature is verified against `https://<team-domain>/cdn-cgi/access/certs`,
+and `iss`, `aud`, `exp` and `nbf` are checked; keys are cached and refetched on rotation.
+Without a valid assertion the password form and its explicit consent are unchanged.
+
+Enable this only when the proxy is the sole route to the server. Keep `/authorize` and
+`/login` behind the proxy and leave the machine endpoints (`/mcp`, `/register`, `/token`,
+`/revoke`, `/.well-known`) directly reachable. Do not put an interactive proxy login in
+front of a route that receives a `POST` body: Access preserves only `GET` navigations, so
+an intercepted `POST` is downgraded to a `GET` and its body is dropped.
+
 ## 2. Initialize email configuration
 
 The same container includes the original upstream CLI at `/opt/email/bin/mcp-email-server`.

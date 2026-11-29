@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 from argon2 import Type, extract_parameters
 
+from .edge_identity import EdgeIdentityVerifier
+
 
 def check_https_url(value: str) -> str:
     parsed = urlsplit(value)
@@ -97,6 +99,9 @@ class Settings:
     port: int = 9557
     access_ttl: int = 900
     refresh_ttl: int = 2592000
+    # When set, a valid Cloudflare Access assertion is trusted as the consent
+    # identity, so the browser login form is skipped.
+    edge_identity: EdgeIdentityVerifier | None = None
 
     def __post_init__(self) -> None:
         check_https_url(self.public_url)
@@ -153,4 +158,9 @@ class Settings:
             engine_command=os.environ.get("MCP_EMAIL_COMMAND", "/opt/email/bin/mcp-email-server"),
             host=os.environ.get("MCP_HOST", "0.0.0.0"),
             port=int(os.environ.get("MCP_PORT", "9557")),
+            edge_identity=EdgeIdentityVerifier.from_env(
+                os.environ.get("MCP_AUTH_EDGE_IDENTITY", ""),
+                os.environ.get("MCP_AUTH_EDGE_TEAM_DOMAIN", ""),
+                os.environ.get("MCP_AUTH_EDGE_AUDIENCE", ""),
+            ),
         )
