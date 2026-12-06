@@ -26,7 +26,44 @@ def _inner() -> EmailMessage:
     msg["References"] = "<private@example.test>"
     msg.set_content('<p>decrypted body <a href="https://example.test/tracker">label</a></p>', subtype="html")
     msg.add_attachment(b"private bytes", maintype="application", subtype="octet-stream", filename="encrypted.asc")
+    invite = EmailMessage(policy=policy.SMTP)
+    invite.set_content(
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Private invite\n"
+        "DESCRIPTION:Join at https://example.test/private-invite\n"
+        "URL:https://example.test/hidden-target\nEND:VEVENT\nEND:VCALENDAR\n",
+        subtype="calendar",
+    )
+    msg.attach(invite)
     return msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_malformed_pgp_envelope_cannot_supply_html_body(
+    email_settings, mock_imap, monkeypatch, pgp_envelope, enabled
+):
+    envelope = pgp_envelope(b"ciphertext")
+    part = EmailMessage()
+    part.set_content("<p>Public envelope part</p>", subtype="html")
+    envelope.attach(part)
+    raw = envelope.as_bytes()
+    client = ClassicEmailHandler(email_settings).incoming_client
+    monkeypatch.setattr(client, "_connect_imap", AsyncMock(return_value=mock_imap))
+    monkeypatch.setattr(
+        client,
+        "_fetch_email_with_formats",
+        AsyncMock(return_value=[f"1 FETCH (BODY[] {{{len(raw)}}}".encode(), raw, b")"]),
+    )
+    decrypt = AsyncMock()
+    monkeypatch.setattr(content_view, "decrypt_pgp", decrypt)
+
+    result = await client.get_email_body_by_id("1", enable_pgp_decryption=enabled, include_html=True)
+
+    assert result is not None
+    assert result["pgp_status"] == ("unavailable" if enabled else "disabled")
+    assert result["body"] == "Public envelope part"
+    assert "html_body" not in result
+    decrypt.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -47,11 +84,13 @@ async def test_only_stdio_decrypts_and_attachment_namespace_is_shared(
     monkeypatch.setattr(client, "_batch_fetch_senders", senders)
     provider = ClassicReadProvider(handler)
     account = ReadAccountSnapshot("test_account", mode, ("bob@example.test",), True, True, True)
-    query = GetEmailContentQuery("test_account", ("1",), include_headers=("Reply-To", "References"))
+    query = GetEmailContentQuery("test_account", ("1",), include_headers=("Reply-To", "References"), include_html=True)
     get_attachment = DownloadAttachmentCommand("test_account", "1", "encrypted.asc")
 
     disabled = (await provider.get_content(query, account)).emails[0]
     assert disabled.pgp_status == "disabled" and disabled.body == ""
+    assert "calendar_events" not in disabled.model_dump(mode="json")
+    assert "html_body" not in disabled.model_dump(mode="json")
     assert (await provider.fetch_attachment(get_attachment, account)).content == b"ciphertext"
     decrypt.assert_not_awaited()
 
@@ -64,6 +103,12 @@ async def test_only_stdio_decrypts_and_attachment_namespace_is_shared(
         assert body.pgp_status == "decrypted"
         assert body.body.split() == ["decrypted", "body", "label"]
         assert body.links == []
+        assert "html_body" not in body.model_dump(mode="json")
+        [event] = body.calendar_events
+        assert event.summary == "Private invite"
+        assert event.description == "Join at https://example.test/private-invite"
+        assert event.meeting_urls == []
+        assert "https://example.test/hidden-target" not in body.model_dump_json()
         assert body.attachments == ["encrypted.asc"]
         assert body.subject == "PGP fixture" and body.sender == "bob@example.test"
         assert body.message_id == "<outer@example.test>" and body.references == "<thread@example.test>"
@@ -76,6 +121,7 @@ async def test_only_stdio_decrypts_and_attachment_namespace_is_shared(
         decrypt.return_value = None
         unavailable = await provider.get_content(query, account)
         assert unavailable.emails[0].pgp_status == "unavailable" and unavailable.failed_ids == []
+        assert "html_body" not in unavailable.emails[0].model_dump(mode="json")
         with pytest.raises(ValueError, match="decryption_unavailable"):
             await provider.fetch_attachment(get_attachment, account)
         decrypt.reset_mock()
@@ -129,8 +175,10 @@ async def test_gpg_decrypts_real_unnamed_binary_or_armored_ciphertext(
     view = await content_view.read_content_view(parsed, enable_pgp_decryption=True)
     assert view.pgp_status == "decrypted"
     client = ClassicEmailHandler(email_settings).incoming_client
-    result = client._parse_email_data(raw, parsed=parsed, decrypted_content=view.content)
+    result = client._parse_email_data(raw, parsed=parsed, decrypted_content=view.content, include_calendar=True)
     assert result["body"].split() == ["decrypted", "body", "label"] and result["attachments"] == ["encrypted.asc"]
+    [event] = result["calendar_events"]
+    assert event.summary == "Private invite" and event.meeting_urls == []
     attachment = client._find_attachment_part(view.content, "encrypted.asc", signed_content_only=True)
     assert attachment is not None and client._attachment_content(attachment) == b"private bytes"
     assert client._find_attachment_part(view.content, "signature.asc", signed_content_only=True) is None

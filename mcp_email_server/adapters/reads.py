@@ -76,6 +76,7 @@ class ClassicReadProvider:
                     body_offset=query.body_offset,
                     max_body_length=query.max_body_length,
                     include_headers=query.include_headers,
+                    include_html=query.include_html,
                     enable_pgp_decryption=account.enable_pgp_decryption and local_stdio_read.get(),
                 )
                 if not email_data:
@@ -91,9 +92,11 @@ class ClassicReadProvider:
                     recipients=email_data["to"],
                     date=email_data["date"],
                     body=email_data["body"],
+                    html_body=email_data.get("html_body"),
                     headers=email_data.get("headers", []),
                     attachments=email_data["attachments"],
                     links=email_data.get("links", []),
+                    calendar_events=email_data.get("calendar_events", []),
                     pgp_status=email_data.get("pgp_status"),
                     provider_keywords=[
                         flag
@@ -112,7 +115,12 @@ class ClassicReadProvider:
             body_bytes = len(email.body.encode("utf-8"))
             if body_bytes > APPLICATION_LIMITS.body_bytes:
                 raise ReadProviderError(f"limit_exceeded: an email body exceeds {APPLICATION_LIMITS.body_bytes} bytes")
-            aggregate_body_bytes += body_bytes
+            html_bytes = len(email.html_body.encode("utf-8")) if email.html_body is not None else 0
+            if html_bytes > APPLICATION_LIMITS.body_bytes:
+                raise ReadProviderError(
+                    f"limit_exceeded: an email HTML body exceeds {APPLICATION_LIMITS.body_bytes} bytes"
+                )
+            aggregate_body_bytes += body_bytes + html_bytes
             if aggregate_body_bytes > APPLICATION_LIMITS.aggregate_body_bytes:
                 raise ReadProviderError(
                     f"limit_exceeded: email bodies exceed {APPLICATION_LIMITS.aggregate_body_bytes} bytes in total"
@@ -139,7 +147,7 @@ class ClassicReadProvider:
                 raise ReadProviderError(
                     f"limit_exceeded: email headers exceed {APPLICATION_LIMITS.aggregate_header_bytes} bytes in total"
                 )
-            # The serialized email entries are a lower bound for the full batch, including links.
+            # Serialized email entries, including links and calendar events, are a lower bound for the full batch.
             aggregate_serialized_email_bytes += len(email.model_dump_json().encode("utf-8"))
             if aggregate_serialized_email_bytes > APPLICATION_LIMITS.spill_file_bytes:
                 raise ReadProviderError(

@@ -17,6 +17,7 @@ from mcp_email_server.application.reads import (
     DownloadAttachmentCommand,
     EmailContentService,
     GetEmailContentQuery,
+    LargeResultReference,
     ListMailboxesQuery,
     MailboxDiscoveryService,
     ReadAccountSnapshot,
@@ -24,6 +25,7 @@ from mcp_email_server.application.reads import (
     ReadProviderError,
 )
 from mcp_email_server.emails.models import (
+    CalendarEvent,
     EmailBodyResponse,
     EmailContentBatchResponse,
     EmailHeaderObservation,
@@ -407,12 +409,13 @@ def test_mailbox_pattern_uses_utf8_byte_limit() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("body", "valid"),
-    [("aaa", True), ("éé", True), ("ééa", False)],
+    ("body", "html_body", "valid"),
+    [("aaa", None, True), ("éé", None, True), ("ééa", None, False), ("é", "é", True), ("é", "éa", False)],
 )
 async def test_content_aggregate_body_limit_uses_utf8_bytes_at_boundaries(
     monkeypatch: pytest.MonkeyPatch,
     body: str,
+    html_body: str | None,
     valid: bool,
 ) -> None:
     monkeypatch.setattr(
@@ -422,7 +425,7 @@ async def test_content_aggregate_body_limit_uses_utf8_bytes_at_boundaries(
     )
     authority, factory, provider = _ports()
     response = EmailContentBatchResponse(
-        emails=[_body("1").model_copy(update={"body": body})],
+        emails=[_body("1").model_copy(update={"body": body, "html_body": html_body})],
         requested_count=1,
         retrieved_count=1,
         failed_ids=[],
@@ -430,11 +433,31 @@ async def test_content_aggregate_body_limit_uses_utf8_bytes_at_boundaries(
     provider.get_content = AsyncMock(return_value=response)
     service = EmailContentService(authority, factory, Mock())
 
+    query = GetEmailContentQuery("work", ("1",), include_html=html_body is not None)
     if valid:
-        assert await service.execute(GetEmailContentQuery("work", ("1",))) == response
+        assert await service.execute(query) == response
     else:
         with pytest.raises(ReadProviderError, match="bodies exceed"):
-            await service.execute(GetEmailContentQuery("work", ("1",)))
+            await service.execute(query)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("html", "valid"), [("éé", True), ("ééa", False)])
+async def test_content_validates_html_limit_independently_of_plain_text(monkeypatch, html, valid) -> None:
+    monkeypatch.setattr(reads_module, "APPLICATION_LIMITS", replace(APPLICATION_LIMITS, body_bytes=4))
+    authority, factory, provider = _ports()
+    email = _body("1")
+    email.html_body = html
+    response = EmailContentBatchResponse(emails=[email], requested_count=1, retrieved_count=1, failed_ids=[])
+    provider.get_content = AsyncMock(return_value=response)
+    service = EmailContentService(authority, factory, Mock())
+    query = GetEmailContentQuery("work", ("1",), include_html=True)
+
+    if valid:
+        assert await service.execute(query) == response  # 4 plain + 4 HTML bytes are valid.
+    else:
+        with pytest.raises(ReadProviderError, match="limit_exceeded: an email HTML body exceeds 4 bytes"):
+            await service.execute(query)
 
 
 @pytest.mark.asyncio
@@ -661,6 +684,72 @@ async def test_oversized_mixed_batch_with_decrypted_content_never_spills_or_mark
     with pytest.raises(ReadProviderError, match="limit_exceeded: reduce the batch or body window"):
         await service.execute(GetEmailContentQuery("work", ("1", "2"), mark_as_read=True))
     spills.write.assert_not_awaited()
+    mark.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decrypted", [False, True])
+async def test_calendar_events_count_against_batch_spill_budget(monkeypatch, decrypted) -> None:
+    account = replace(_account(), enable_pgp_decryption=decrypted)
+    authority, factory, provider = _ports(initial=account)
+    email = _body("1").model_copy(update={"pgp_status": "decrypted" if decrypted else None})
+    response = EmailContentBatchResponse(emails=[email], requested_count=1, retrieved_count=1, failed_ids=[])
+    assert "calendar_events" not in email.model_dump(mode="json")
+    original_size = len(response.model_dump_json().encode("utf-8"))
+    event = CalendarEvent(description="d" * APPLICATION_LIMITS.calendar_description_chars)
+    email.calendar_events = [event]
+    data = response.model_dump_json().encode("utf-8")
+    ceiling = original_size + 512
+    assert original_size < ceiling < len(data)
+    monkeypatch.setattr(
+        limits_module, "APPLICATION_LIMITS", replace(APPLICATION_LIMITS, serialized_response_bytes=ceiling)
+    )
+    provider.get_content = AsyncMock(return_value=response)
+    spill = Mock(write=AsyncMock(return_value=LargeResultReference("/private/content.json", len(data), "test-digest")))
+    mark = Mock(execute=AsyncMock())
+    service = EmailContentService(authority, factory, mark, spill)
+    if decrypted:
+        with pytest.raises(ReadProviderError, match="limit_exceeded: reduce the batch or body window"):
+            await service.execute(GetEmailContentQuery("work", ("1",), mark_as_read=True))
+        spill.write.assert_not_awaited()
+    else:
+        result = await service.execute(GetEmailContentQuery("work", ("1",)))
+        assert result.content_omitted and result.output_bytes == len(data)
+        spill.write.assert_awaited_once_with(prefix="email-content", content=data)
+    mark.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decrypted", [False, True])
+async def test_html_can_trigger_spill_but_a_mixed_batch_with_decrypted_content_never_spills(
+    monkeypatch, decrypted
+) -> None:
+    account = replace(_account(), enable_pgp_decryption=decrypted)
+    authority, factory, provider = _ports(initial=account)
+    ordinary, other = _body("1"), _body("2")
+    if decrypted:
+        other.pgp_status = "decrypted"
+    response = EmailContentBatchResponse(emails=[ordinary, other], requested_count=2, retrieved_count=2, failed_ids=[])
+    inline_limit = len(response.model_dump_json().encode("utf-8"))
+    ordinary.html_body = "<p>Formatted</p>"
+    serialized = response.model_dump_json().encode("utf-8")
+    monkeypatch.setattr(
+        limits_module, "APPLICATION_LIMITS", replace(APPLICATION_LIMITS, serialized_response_bytes=inline_limit)
+    )
+    provider.get_content = AsyncMock(return_value=response)
+    spill = Mock(write=AsyncMock(return_value=LargeResultReference("/private/content.json", len(serialized), "digest")))
+    mark = Mock(execute=AsyncMock())
+    service = EmailContentService(authority, factory, mark, spill)
+    query = GetEmailContentQuery("work", ("1", "2"), include_html=True, mark_as_read=decrypted)
+
+    if decrypted:
+        with pytest.raises(ReadProviderError, match="limit_exceeded: reduce the batch or body window"):
+            await service.execute(query)
+        spill.write.assert_not_awaited()
+    else:
+        result = await service.execute(query)
+        assert result.content_omitted and result.emails == []
+        spill.write.assert_awaited_once_with(prefix="email-content", content=serialized)
     mark.execute.assert_not_awaited()
 
 

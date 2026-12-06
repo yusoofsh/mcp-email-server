@@ -826,7 +826,66 @@ async def test_managed_stdio_missing_database_fails_closed_without_legacy_fallba
 
 
 @pytest.mark.asyncio
-async def test_content_headers_over_stdio_against_greenmail(tmp_path: Path) -> None:
+async def test_read_html_and_save_formatted_reply_draft_over_stdio(tmp_path: Path) -> None:
+    _wait_until_ready()
+    _ensure_empty_mailboxes(ALICE, ["INBOX", "Drafts"])
+    html = "<p>Keep <strong>this formatting</strong>.</p>"
+    message = EmailMessage()
+    message["From"] = BOB[0]
+    message["To"] = ALICE[0]
+    message["Subject"] = "HTML draft source"
+    message["Message-ID"] = "<html-draft-source@example.test>"
+    message.set_content("Plain alternative")
+    message.add_alternative(html, subtype="html")
+    with _imap_session(ALICE) as client:
+        status, _ = client.append("INBOX", None, None, message.as_bytes(policy=policy.SMTP))
+        assert status == "OK"
+    original = _wait_for_message(ALICE, "INBOX", "HTML draft source")
+    config_path = tmp_path / "config.toml"
+    config = CONFIG_TEMPLATE.replace(
+        'account_name = "alice"\n', 'account_name = "alice"\nallow_protocol_commands = false\n'
+    )
+    config_path.write_text(config, encoding="utf-8")
+    config_path.chmod(0o600)
+    server_env = {key: value for key, value in os.environ.items() if not key.startswith("MCP_EMAIL_SERVER_")}
+    server_env["MCP_EMAIL_SERVER_CONFIG_PATH"] = str(config_path)
+    server = StdioServerParameters(
+        command=str(Path(sys.executable).with_name("mcp-email-server")), args=["stdio"], env=server_env, cwd=Path.cwd()
+    )
+    async with stdio_client(server) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream, read_timeout_seconds=timedelta(seconds=15)) as session:
+            await session.initialize()
+            query = {"account_name": "alice", "email_ids": [original.uid]}
+            [default] = (await _call_tool(session, "get_emails_content", query))["emails"]
+            assert "html_body" not in default
+            [item] = (await _call_tool(session, "get_emails_content", {**query, "include_html": True}))["emails"]
+            assert item["body"].splitlines() == ["Plain alternative"]
+            assert item["html_body"].splitlines() == [html]
+            await _call_tool(
+                session,
+                "save_to_mailbox",
+                {
+                    "account_name": "alice",
+                    "recipients": [BOB[0]],
+                    "subject": "Re: HTML draft source",
+                    "in_reply_to": item["message_id"],
+                    "references": item["message_id"],
+                    "body": "<p>Reply</p><blockquote>" + item["html_body"].rstrip("\r\n") + "</blockquote>",
+                    "html": True,
+                },
+            )
+
+    draft = _wait_for_message(ALICE, "Drafts", "Re: HTML draft source")
+    assert r"\Draft" in draft.flags
+    assert draft.message["In-Reply-To"] == "<html-draft-source@example.test>"
+    assert draft.message.get_content_type() == "text/html"
+    payload = draft.message.get_payload(decode=True)
+    assert isinstance(payload, bytes)
+    assert payload.splitlines() == [f"<p>Reply</p><blockquote>{html}</blockquote>".encode()]
+
+
+@pytest.mark.asyncio
+async def test_content_headers_and_calendar_over_stdio_against_greenmail(tmp_path: Path) -> None:
     _wait_until_ready()
     _ensure_empty_mailboxes(BOB, ["INBOX"])
     message = EmailMessage()
@@ -836,8 +895,14 @@ async def test_content_headers_over_stdio_against_greenmail(tmp_path: Path) -> N
     message["From"] = ALICE[0]
     message["To"] = BOB[0]
     message["Reply-To"] = "billing@example.test"
-    message["Subject"] = "Synthetic content header test"
+    message["Subject"] = "Synthetic content header and calendar test"
     message.set_content("Synthetic body")
+    message.add_alternative(
+        "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:greenmail-test\n"
+        "SUMMARY:Synthetic meeting\nDTSTART:20261201T100000Z\n"
+        "CONFERENCE:https://example.test/join\nEND:VEVENT\nEND:VCALENDAR\n",
+        subtype="calendar",
+    )
     with _imap_session(BOB) as client:
         status, _ = client.append("INBOX", None, None, message.as_bytes(policy=policy.SMTP))
         assert status == "OK"
@@ -859,12 +924,18 @@ async def test_content_headers_over_stdio_against_greenmail(tmp_path: Path) -> N
             await session.initialize()
             query = {"account_name": "bob", "email_ids": [observed.uid]}
             default_result = await _call_tool(session, "get_emails_content", query)
-            assert default_result["emails"][0]["headers"] == [
+            [email] = default_result["emails"]
+            assert email["headers"] == [
                 {"name": "Received", "value": "by mx.example.test"},
                 {"name": "Authentication-Results", "value": "mx.example.test; dmarc=pass"},
                 {"name": "Received", "value": "by upstream.example.test"},
                 {"name": "Reply-To", "value": "billing@example.test"},
             ]
+            assert email["body"].splitlines() == ["Synthetic body"] and email["attachments"] == []
+            [event] = email["calendar_events"]
+            assert event["method"] == "REQUEST" and event["uid"] == "greenmail-test"
+            assert event["summary"] == "Synthetic meeting" and event["start"] == "2026-12-01T10:00:00Z"
+            assert event["meeting_urls"] == ["https://example.test/join"]
             custom = await _call_tool(session, "get_emails_content", {**query, "include_headers": ["subject"]})
             assert custom["emails"][0]["headers"] == [{"name": "Subject", "value": str(message["Subject"])}]
             disabled = await _call_tool(session, "get_emails_content", {**query, "include_headers": []})

@@ -34,6 +34,23 @@ before release.
 | release artifacts and container delivery           | 12                     | exact source/version, restricted image, raw stdio, multi-platform, and publication gates                     |
 | single-operator remote OAuth front end             | 13                     | DCR callback validation, PKCE, consent, redirect safety, limits, and image verification                      |
 
+### Optional HTML body read gate
+
+Verify spec 06's MIME selection, omission, UTF-8 body budgets, and OpenPGP/MIME
+isolation. Snapshot the additive input and output schemas and exercise an opt-in
+HTML read and formatted reply draft through GreenMail stdio without
+`email_command`. Document the option and untrusted-markup boundary in
+`docs/tools.md` and `docs/security.md`.
+
+### Calendar event read gate
+
+Verify spec 06's MIME and component boundaries, inline precedence and event
+identity, text decoding, field bounds, and ordinary spill and decrypted no-spill
+behavior. Exercise a direct invite through GreenMail stdio and include the
+additive output schema in the exact MCP catalog snapshot under spec 10. Keep the
+user-facing read contract and trust boundaries in `docs/tools.md` and
+`docs/security.md`.
+
 ### Local OpenPGP/MIME gate
 
 Verify the global default-off policy, legacy override and import, v7-to-v8 catalog

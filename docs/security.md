@@ -231,11 +231,11 @@ Windows cross-process locks use the maintained `filelock` `NtCreateFile` and
 reparse points, deny delete sharing, use a fixed byte range, time out in a bounded
 period, and are released by process termination. SQLite DB/WAL/SHM/lock objects
 are validated before open and again after WAL setup. On Windows, sidecar
-validation runs under the setup lock because SQLite creates an inherited-DACL
-sidecar before the adapter can harden it; concurrent local opens wait rather than
-rejecting that bounded intermediate state. Every current SQLite sidecar is
-rehardened and revalidated because another connection's final close
-may delete and recreate WAL/SHM under a new identity. Post-commit reconciliation
+validation runs under the setup lock even for schema preflight. SQLite can
+create WAL/SHM with inherited ACLs during a transaction, and may delete or
+recreate them at close. The adapter verifies private access before protecting
+the DACL and revalidates the same handle. It rejects unsafe sidecars without
+repairing their permissions. Post-commit reconciliation
 contention is logged and deferred rather than misreporting a committed mutation
 as failed; the next open still performs strict prevalidation before SQLite.
 These NTFS identity and DACL controls protect both catalog state and the
@@ -337,6 +337,23 @@ person, invoice, or payment instruction. Compare `Reply-To` with the displayed
 sender before replying; a difference can be legitimate and is a signal to review,
 not a verdict. Missing or untrusted evidence should
 not automatically pass a business rule that requires authentication.
+
+## Original HTML in content reads
+
+`get_emails_content(include_html=true)` returns decoded HTML as untrusted
+markup. The server does not sanitize or render it or fetch resources it
+references. Clients should treat the markup as data and apply their own safety
+policy before rendering it or quoting it in a reply.
+
+## Calendar event observations
+
+`get_emails_content` treats calendar fields, people, and links as untrusted email
+content. They do not verify the organizer, establish an invitation's validity,
+or trigger an RSVP, import, or meeting join. The server neither fetches nor
+validates meeting URLs as destinations. It extracts events from direct MIME
+parts only; attached messages and nested multipart attachments are not sources.
+Forwarding does not extract calendar events and still uses the caller's
+attachment setting.
 
 ## Temporary oversized results
 
@@ -711,7 +728,11 @@ the integrity of the decrypted data; it does not authenticate the sender or
 verify a detached signature. Allowlist and reply-thread evidence still comes
 from the original outer message.
 
-The server does not index, log, or automatically spill decrypted content. An
+Recognized OpenPGP/MIME messages never include `html_body`, even when requested.
+Decrypted calendar fields are visible to the local MCP host as text. Their
+`meeting_urls` arrays are empty, but the description and other text fields can
+still contain URLs. The server does not index, log, or automatically spill
+decrypted content. An
 explicit attachment download can write a plaintext file under the existing
 attachment and destination policies. Metadata queries, HTTP reads, and forwarding
 never use decrypted content. Do not quote decrypted material in an unencrypted

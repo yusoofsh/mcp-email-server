@@ -224,6 +224,16 @@ addition to direct Python tests.
 `decrypted`, `disabled`, and `unavailable`; ordinary mail omits it. Spec 06 owns
 PGP/MIME result semantics. No input, tool identity, or catalog visibility changes.
 
+`get_emails_content` also exposes an additive `calendar_events` output list on
+`EmailBodyResponse`; omit it when empty. The schema describes `CalendarEvent`
+scheduling fields, time-zone labels, attendees, and meeting URLs. Spec 06 owns
+observation scope, ordering, bounds, and decryption behavior. No input or
+mutation changes are required.
+
+`get_emails_content` accepts optional `include_html` (default `false`) and adds
+optional `html_body` to each `EmailBodyResponse`. The existing plain-text `body`
+and tool annotations are unchanged. Spec 06 owns selection, omission, and bounds.
+
 ## Compatibility and Evolution
 
 A public catalog change requires:
