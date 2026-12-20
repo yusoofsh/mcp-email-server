@@ -9,7 +9,7 @@ description = "Single-operator FastMCP OAuth front end for the Wh1isper email en
 requires-python = ">=3.13,<3.14"
 license = "BSD-3-Clause"
 dependencies = [
-  "fastmcp==4.0.5",
+  "fastmcp==4.1.2",
   "mcp==2.2.0",
   "argon2-cffi==25.1.0",
   "cryptography>=50.0.1",
