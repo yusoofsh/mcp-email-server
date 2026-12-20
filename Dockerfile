@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # One deployment image. SDK-v1 mail engine and FastMCP auth remain isolated.
 # Keep the multi-architecture base tags and manifest digests together when patching.
-FROM ghcr.io/astral-sh/uv:0.11.29@sha256:eb2843a1e56fd9e30c7276ce1a52cba86e64c7b385f5e3279a0e08e02dd058fc AS uv
+FROM ghcr.io/astral-sh/uv:0.13.4@sha256:9f130421e930bfbdc563c00740466603f8723158e90297d07957c2294640262b AS uv
 # The official multi-architecture index digest is shared by every Python stage.
 FROM python:3.13.15-slim-trixie@sha256:7c61056e61ac89e852de05f3dc6fa51a6dd2181797bceed46aa725dd7cb2cd3b AS email-builder
 COPY --from=uv /uv /bin/uv
