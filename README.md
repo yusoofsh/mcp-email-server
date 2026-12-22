@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.Wh1isper/mcp-email-server -->
+
 # Private Email MCP
 
 One self-hosted email MCP deployment: the original Python IMAP/SMTP engine behind
@@ -38,6 +40,23 @@ The login password and mail-provider credentials are separate. Configure mailbox
 interactively using the included engine CLI; never send credentials through chat.
 The upstream mail tools, sender/recipient policies and attachment controls remain
 intact. This is a single-operator service, not multi-tenant mailbox isolation.
+
+## Email providers
+
+Upstream setup notes for each provider preset:
+
+- [Gmail](https://mcp-email-server.wh1isper.top/providers/#gmail)
+- [iCloud](https://mcp-email-server.wh1isper.top/providers/#icloud)
+- [Yahoo](https://mcp-email-server.wh1isper.top/providers/#yahoo)
+- [Fastmail](https://mcp-email-server.wh1isper.top/providers/#fastmail)
+- [Zoho](https://mcp-email-server.wh1isper.top/providers/#zoho)
+- [Proton Mail Bridge](https://mcp-email-server.wh1isper.top/providers/#proton-mail-bridge)
+- [Outlook / Microsoft 365](https://mcp-email-server.wh1isper.top/providers/#outlook-microsoft-365)
+- [QQ Mail](https://mcp-email-server.wh1isper.top/providers/#qq-mail)
+- [NetEase](https://mcp-email-server.wh1isper.top/providers/#netease)
+- [Aliyun Mail](https://mcp-email-server.wh1isper.top/providers/#aliyun-mail)
+- [Tencent Exmail](https://mcp-email-server.wh1isper.top/providers/#tencent-exmail)
+- [Custom IMAP/SMTP](https://mcp-email-server.wh1isper.top/providers/#custom-imap-smtp)
 
 ## Validation and maintenance
 

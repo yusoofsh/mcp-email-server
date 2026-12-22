@@ -21,7 +21,7 @@ from email.mime.text import MIMEText
 from email.parser import BytesParser
 from email.policy import SMTP as SMTP_POLICY
 from email.policy import SMTPUTF8 as SMTPUTF8_POLICY
-from email.policy import compat32, default
+from email.policy import Compat32, compat32, default
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -67,6 +67,7 @@ from mcp_email_server.application.mutations import (
     normalize_thread_message_ids,
     validate_mailbox_name,
 )
+from mcp_email_server.application.senders import SenderPolicyDeniedError
 from mcp_email_server.config import (
     EmailServer,
     EmailSettings,
@@ -81,6 +82,7 @@ from mcp_email_server.emails.calendar import CalendarEventKey, parse_calendar_ev
 from mcp_email_server.emails.content_view import read_content_view
 from mcp_email_server.emails.headers import ContentHeaderLimitError, select_content_headers
 from mcp_email_server.emails.models import (
+    AttachmentDetail,
     AttachmentDownloadResponse,
     CalendarEvent,
     EmailBodyResponse,
@@ -114,6 +116,141 @@ MAX_RAW_EMAIL_BYTES = MAX_TOTAL_ATTACHMENT_BYTES
 FORWARD_SOURCE_BODY_WINDOW = APPLICATION_LIMITS.body_bytes + 1
 SmtpDataTransport = Literal["7bit", "8bit", "binary", "invalid"]
 _HIGH_BIT_OCTET = re.compile(rb"[\x80-\xff]")
+_METADATA_FETCH_ROW = re.compile(rb"(?:\* )?([0-9]+) FETCH\b", re.IGNORECASE)
+_FETCH_ATOM = rb'[^ ()\[\]{}"\x00-\x1f\x7f]+'
+_FETCH_QUOTED = rb'"(?:[^"\\\x00\r\n]|\\["\\])*"'
+_FETCH_LITERAL = re.compile(rb"(?<=[ (])\{([0-9]+)\}\Z")
+_FETCH_NAME = re.compile(_FETCH_ATOM)
+_FETCH_VALUE = re.compile(_FETCH_QUOTED + rb"|\x00|" + _FETCH_ATOM)
+_FETCH_GROUP_TOKENS = re.compile(_FETCH_QUOTED + rb'|["()\]\x00-\x1f\x7f]')
+_FETCH_ORIGIN = re.compile(rb"<[0-9]+>")
+_FETCH_FROM = b"BODY[HEADER.FIELDS (FROM)]"
+_FETCH_FROM_NAMES = re.compile(rb'BODY\[HEADER\.FIELDS \((?:FROM|"FROM")\)\](?:<0>)?')
+_FETCH_UID_NUMBER = re.compile(rb"[1-9][0-9]{0,9}")
+_METADATA_UID_FETCH_CHUNK_SIZE = 500  # Bound aioimaplib's recursive response parser.
+
+
+def _fetch_group_end(raw: bytes, start: int, error: str) -> int:
+    """Skip a section name or a parenthesized value, including nested lists and quoted text."""
+    section = raw[start : start + 1] == b"["
+    depth = 0 if section else 1
+    for match in _FETCH_GROUP_TOKENS.finditer(raw, start + 1):
+        token = match[0]
+        if token == b"(":
+            depth += 1
+        elif token == b")":
+            if depth == 0:
+                break
+            depth -= 1
+            if depth == 0 and not section:
+                return match.end()
+        elif token == b"]":
+            if depth == 0 and section:
+                return match.end()
+        elif token != b"\x00" and len(token) == 1:  # Neither quoted text nor a framed literal.
+            break
+    raise MetadataProviderObservationError(error)
+
+
+def _fetch_attribute(raw: bytes, start: int, error: str) -> tuple[bytes, bytes, int]:
+    name = _FETCH_NAME.match(raw, start)
+    if name is None:
+        raise MetadataProviderObservationError(error)
+    end = name.end()
+    if raw[end : end + 1] == b"[":
+        end = _fetch_group_end(raw, end, error)
+        if (origin := _FETCH_ORIGIN.match(raw, end)) is not None:
+            end = origin.end()
+    key = raw[start:end].upper()
+    if _FETCH_FROM_NAMES.fullmatch(key):
+        key = _FETCH_FROM
+    if raw[end : end + 1] != b" ":
+        raise MetadataProviderObservationError(error)
+    start = end + 1
+    if raw[start : start + 1] == b"(":
+        end = _fetch_group_end(raw, start, error)
+    else:
+        value = _FETCH_VALUE.match(raw, start)
+        if value is None:
+            raise MetadataProviderObservationError(error)
+        end = value.end()
+    return key, raw[start:end], end
+
+
+def _frame_fetch_row(
+    data: Sequence[object], index: int, raw: bytes, error: str
+) -> tuple[bytes, dict[int, bytearray], int]:
+    """Rejoin protocol fragments, leaving literal payloads opaque even inside lists."""
+    parts: list[bytes] = []
+    literals: dict[int, bytearray] = {}
+    offset = 0
+    while True:
+        if b"\x00" in raw:  # Reserved for local literal placeholders.
+            raise MetadataProviderObservationError(error)
+        marker = _FETCH_LITERAL.search(raw)
+        if marker is None:
+            parts.append(raw)
+            return b"".join(parts), literals, index
+        if index + 2 >= len(data):
+            raise MetadataProviderObservationError(error)
+        literal, trailer = data[index + 1 : index + 3]
+        if not isinstance(literal, bytearray) or not isinstance(trailer, bytes) or not trailer.startswith((b" ", b")")):
+            raise MetadataProviderObservationError(error)
+        if (marker[1].lstrip(b"0") or b"0") != str(len(literal)).encode("ascii"):
+            raise MetadataProviderObservationError(error)
+        parts.extend((raw[: marker.start()], b"\x00"))
+        offset += marker.start()
+        literals[offset] = literal
+        offset += 1
+        index += 2
+        raw = trailer
+
+
+def _metadata_fetch_attributes(
+    raw: bytes, literals: dict[int, bytearray], error: str
+) -> dict[bytes, bytes | bytearray]:
+    if not raw.startswith(b" ("):
+        raise MetadataProviderObservationError(error)
+    pos = 2
+    attributes: dict[bytes, bytes | bytearray] = {}
+    while True:
+        name, value, end = _fetch_attribute(raw, pos, error)
+        if name in (b"UID", b"INTERNALDATE", _FETCH_FROM, b"FLAGS") and name in attributes:
+            raise MetadataProviderObservationError(error)
+        attributes[name] = literals[end - 1] if value == b"\x00" else value
+        if end == len(raw) - 1 and raw[end : end + 1] == b")":
+            return attributes
+        if raw[end : end + 1] != b" ":
+            raise MetadataProviderObservationError(error)
+        pos = end + 1
+
+
+def _metadata_fetch_rows(
+    data: object, error: str, *, legacy_inventory: bool = False
+) -> Iterator[tuple[bytes, dict[bytes, bytes | bytearray]]]:
+    """Yield FETCH rows without reading UID-like text from quotes, lists or literals."""
+    if not isinstance(data, list | tuple):
+        raise MetadataProviderObservationError(error)
+    last = -1
+    for index, line in enumerate(data):
+        if index <= last or not (isinstance(line, bytes) or (legacy_inventory and isinstance(line, bytearray))):
+            continue
+        row = _METADATA_FETCH_ROW.match(line)
+        if row is None:
+            continue
+        raw, literals, last = _frame_fetch_row(data, index, bytes(line[row.end() :]), error)
+        attributes = _metadata_fetch_attributes(raw, literals, error)
+        flags = attributes.get(b"FLAGS")
+        if len(attributes) == 1 and isinstance(flags, bytes) and flags.startswith(b"("):
+            continue  # Unsolicited FLAGS update without UID or requested data.
+        yield row[1], attributes
+
+
+def _metadata_fetch_uid(attributes: dict[bytes, bytes | bytearray], error: str) -> str:
+    uid = attributes.get(b"UID")
+    if not isinstance(uid, bytes) or _FETCH_UID_NUMBER.fullmatch(uid) is None or int(uid) > MAX_IMAP_UID:
+        raise MetadataProviderObservationError(error)
+    return uid.decode("ascii")
 
 
 def _addresses_for_header(message: Message, field_name: str) -> list[Address]:
@@ -218,11 +355,34 @@ def _classify_smtp_data_transport(message: Message, message_bytes: bytes) -> Smt
     return "8bit" if body_has_high_bit else "7bit"
 
 
+class _ImapAppendCompat32Policy(Compat32):
+    """Fold non-ASCII address headers structurally without refolding other headers."""
+
+    _ADDRESS_HEADERS = frozenset({"from", "sender", "to", "cc", "bcc", "reply-to"})
+    # RFC 2047 limits lines containing encoded-words to 76 characters and the
+    # words themselves to 75. Leave all other headers under compat32.
+    _ADDRESS_FOLD_POLICY = SMTP_POLICY.clone(max_line_length=76)
+
+    def fold_binary(self, name: str, value: str) -> bytes:
+        # Compat32 also accepts legacy Header objects at runtime.
+        if name.lower() in self._ADDRESS_HEADERS and isinstance(value, str) and not value.isascii():
+            return self._ADDRESS_FOLD_POLICY.fold_binary(name, value)
+        return super().fold_binary(name, value)
+
+
+_IMAP_APPEND_COMPAT32_POLICY = _ImapAppendCompat32Policy(linesep="\r\n")
+
+
 def _serialize_message_for_imap_append(message: Message, *, utf8: bool | None = None) -> bytes:
     """Serialize one IMAP APPEND payload with RFC-compliant CRLF line endings."""
     requires_utf8 = _message_requires_smtputf8(message) if utf8 is None else utf8
-    policy = SMTPUTF8_POLICY if requires_utf8 else message.policy
-    return message.as_bytes(policy=policy.clone(linesep="\r\n"))
+    if requires_utf8:
+        policy = SMTPUTF8_POLICY
+    elif message.policy is compat32:
+        policy = _IMAP_APPEND_COMPAT32_POLICY
+    else:
+        policy = message.policy.clone(linesep="\r\n")
+    return message.as_bytes(policy=policy)
 
 
 def _as_modern_smtp_message(message: Message) -> EmailMessage:
@@ -243,13 +403,13 @@ def _first_thread_header(message: Message, name: str) -> str | None:
 
 
 def normalize_forwarded_part(part: Message) -> Message:
-    """Return a compat32 copy of one source MIME part, safe to attach to a compat32 container.
+    """Return a compat32 copy of one source MIME part for SMTP and IMAP serialization.
 
     ``forward_email`` parses the source message with ``BytesParser(policy=default)``,
     which yields ``EmailMessage`` sub-parts whose headers are *structured* objects.
-    ``compose_message`` builds legacy ``MIMEMultipart``/``MIMEText`` containers, and the
-    send paths flatten them under several different policies (``SMTP``, ``SMTPUTF8``,
-    ``compat32`` for the IMAP Sent copy, plus aiosmtplib's own re-flatten). A structured
+    SMTP uses ``SMTP`` or ``SMTPUTF8`` (the legacy path can also re-flatten through
+    aiosmtplib). Ordinary IMAP APPEND retains ``compat32`` folding for MIME content
+    headers; internationalized IMAP APPEND uses ``SMTPUTF8``. A structured
     header re-serialized under ``SMTPUTF8`` emits raw UTF-8 parameter values; when that
     output is re-parsed and flattened again under ``SMTP`` the original RFC 2231 charset
     is lost and the parameter is re-encoded as ``unknown-8bit``. Round-tripping the part
@@ -1002,6 +1162,18 @@ def _matches_related_start(content_id: str, start: str) -> bool:
     )
 
 
+def _related_root_parts(part: Message, payload: Sequence[object]) -> list[Message]:
+    """Select the related root without falling back if an explicit start does not match."""
+    start = part.get_param("start")
+    if start is None:
+        return [first] if payload and isinstance(first := payload[0], Message) else []
+    if isinstance(start, str):
+        for child in payload:
+            if isinstance(child, Message) and _matches_related_start(str(child.get("Content-ID", "")), start):
+                return [child]
+    return []
+
+
 def _html_links(html: str) -> list[dict[str, str]]:
     """Return the content links of an HTML email body, in document order, one per target.
 
@@ -1451,6 +1623,14 @@ def _smtp_error_category(error: Exception) -> str:
     return "unexpected"
 
 
+def _format_sender(sender_name: str, sender_address: str) -> str:
+    if sender_address.isascii():
+        return email.utils.formataddr((str(Header(sender_name, "utf-8")), sender_address))
+    # formataddr accepts only ASCII addr-specs. Preserve RFC 6532 UTF-8.
+    quoted_name = email.utils.quote(sender_name)
+    return f'"{quoted_name}" <{sender_address}>' if quoted_name else sender_address
+
+
 class EmailClient:
     def __init__(
         self,
@@ -1472,18 +1652,9 @@ class EmailClient:
             parsed_sender_name, parsed_sender_address = email.utils.parseaddr(raw_sender)
             self.sender_name = sender_name if sender_name is not None else parsed_sender_name
             self.sender_address = sender_address or parsed_sender_address or None
-        if self.sender_address is None:
-            self.sender = raw_sender
-        else:
-            try:
-                self.sender_address.encode("ascii")
-            except UnicodeEncodeError:
-                # ``formataddr`` requires an ASCII addr-spec. RFC 6532 permits
-                # this UTF-8 mailbox when SMTPUTF8 is negotiated at submission.
-                quoted_name = email.utils.quote(self.sender_name)
-                self.sender = f'"{quoted_name}" <{self.sender_address}>' if quoted_name else self.sender_address
-            else:
-                self.sender = email.utils.formataddr((str(Header(self.sender_name, "utf-8")), self.sender_address))
+        self.sender = (
+            raw_sender if self.sender_address is None else _format_sender(self.sender_name, self.sender_address)
+        )
 
         self.imap_class = aioimaplib.IMAP4_SSL if self.email_server.use_ssl else aioimaplib.IMAP4
 
@@ -1673,17 +1844,7 @@ class EmailClient:
                 if signed_container:
                     payload = payload[:1]
                 if related_root_only and part.get_content_type() == "multipart/related":
-                    start = part.get_param("start")
-                    if start is None:
-                        payload = payload[:1]
-                    else:
-                        payload = [
-                            child
-                            for child in payload
-                            if isinstance(child, Message)
-                            and isinstance(start, str)
-                            and _matches_related_start(str(child.get("Content-ID", "")), start)
-                        ][:1]
+                    payload = _related_root_parts(part, payload)
                 for child in payload:
                     if isinstance(child, Message):
                         yield from self._iter_content_parts(
@@ -1696,21 +1857,39 @@ class EmailClient:
             return
         yield part, False
 
+    @staticmethod
+    def _listed_attachment_name(part: Message, is_attachment: bool) -> str | None:
+        filename = part.get_filename() if is_attachment else None
+        return filename if isinstance(filename, str) and filename else None
+
+    @staticmethod
+    def _attachment_id(ordinal: int, *, decrypted: bool) -> str:
+        view = "decrypted" if decrypted else "outer"
+        return f"{view}:{ordinal}"
+
     def _find_attachment_part(
-        self, message: Message, name: str, *, signed_content_only: bool = False
+        self,
+        message: Message,
+        name: str,
+        *,
+        signed_content_only: bool = False,
+        attachment_id: str | None = None,
     ) -> Message | None:
-        """Match listed attachment roots, preferring exact names over NFC aliases."""
+        """Match a listed root by explicit ID or, when omitted, by exact/NFC name."""
         normalized_name = self._normalize_attachment_name(name)
         fallback = None
+        ordinal = 0
         for part, is_attachment in self._iter_content_parts(message, signed_content_only=signed_content_only):
-            if not is_attachment:
+            filename = self._listed_attachment_name(part, is_attachment)
+            if filename is None:
                 continue
-            filename = part.get_filename()
-            if not isinstance(filename, str) or not filename:
-                continue
-            if filename == name:
+            ordinal += 1
+            if attachment_id is not None:
+                if attachment_id == self._attachment_id(ordinal, decrypted=signed_content_only):
+                    return part if filename == name else None
+            elif filename == name:
                 return part
-            if fallback is None and self._normalize_attachment_name(filename) == normalized_name:
+            elif fallback is None and self._normalize_attachment_name(filename) == normalized_name:
                 fallback = part
         return fallback
 
@@ -1740,6 +1919,56 @@ class EmailClient:
             return ""
         return charsets.decode_text(payload, part.get_content_charset("utf-8"))
 
+    def _iter_html_body_parts(self, part: Message) -> Iterator[str]:
+        """Yield the nonblank decoded parts of the selected HTML representation."""
+        content_type = part.get_content_type()
+        if (
+            part.get_content_maintype() == "message"
+            or self._is_attachment_part(part)
+            or content_type == "multipart/encrypted"
+        ):
+            return
+
+        if not part.is_multipart() or not isinstance(payload := part.get_payload(), list):
+            decoded = self._decode_text_part(part) if content_type == "text/html" else ""
+            if decoded.strip():
+                yield decoded
+            return
+
+        if content_type == "multipart/related":
+            payload = _related_root_parts(part, payload)
+        elif content_type == "multipart/signed":
+            payload = payload[:1]
+
+        alternative = content_type == "multipart/alternative"
+        for child in reversed(payload) if alternative else payload:
+            if not isinstance(child, Message):
+                continue
+            parts = self._iter_html_body_parts(child)
+            if alternative:
+                # A missing representation permits fallback; a selected one is atomic.
+                first = next(parts, None)
+                if first is not None:
+                    yield first
+                    yield from parts
+                    return
+            else:
+                yield from parts
+
+    def _extract_html_body(self, message: Message) -> str | None:
+        """Join eligible markup within the UTF-8 budget, or omit it as a whole."""
+        parts: list[str] = []
+        html_bytes = 0
+        for decoded in self._iter_html_body_parts(message):
+            try:
+                html_bytes += len(decoded.encode("utf-8"))
+            except UnicodeEncodeError:
+                return None
+            if html_bytes > APPLICATION_LIMITS.body_bytes:
+                return None
+            parts.append(decoded)
+        return "".join(parts) if parts else None
+
     def _parse_email_data(  # noqa: C901
         self,
         raw_email: bytes,
@@ -1752,6 +1981,7 @@ class EmailClient:
         decrypted_content: Message | None = None,
         include_calendar: bool = False,
         include_html: bool = False,
+        include_attachment_details: bool = False,
     ) -> dict[str, Any]:
         """Parse raw email data into a structured dictionary.
 
@@ -1783,16 +2013,26 @@ class EmailClient:
         # Get body content
         body = ""
         html_body = ""  # Fallback if no text/plain
-        attachments = []
+        attachments: list[str] = []
+        attachment_details: list[AttachmentDetail] = []
 
         decrypted = decrypted_content is not None
         content = email_message if decrypted_content is None else decrypted_content
         for part, is_attachment in self._iter_content_parts(content, signed_content_only=decrypted):
             content_type = part.get_content_type()
             if is_attachment:
-                filename = part.get_filename()
-                if isinstance(filename, str) and filename:
+                filename = self._listed_attachment_name(part, is_attachment)
+                if filename is not None:
                     attachments.append(filename)
+                    if include_attachment_details:
+                        attachment_details.append(
+                            AttachmentDetail(
+                                attachment_id=self._attachment_id(len(attachments), decrypted=decrypted),
+                                filename=filename,
+                                content_id=str(part.get("Content-ID", "")) or None,
+                                mime_type=content_type,
+                            )
+                        )
             elif content_type == "text/plain":
                 body += self._decode_text_part(part)
             elif content_type == "text/html" and not body:
@@ -1848,23 +2088,12 @@ class EmailClient:
                 else []
             ),
         }
+        if include_attachment_details:
+            email_data["attachment_details"] = attachment_details
         if include_html and not decrypted:
-            for part, is_attachment in self._iter_content_parts(
-                content, related_root_only=True, exclude_encapsulated=True
-            ):
-                if is_attachment or part.get_content_type() != "text/html":
-                    continue
-                decoded = self._decode_text_part(part)
-                if not decoded.strip():
-                    continue
-                try:
-                    html_bytes = len(decoded.encode("utf-8"))
-                except UnicodeEncodeError:
-                    # Invalid Unicode in an optional field must not drop the message.
-                    break
-                if html_bytes <= APPLICATION_LIMITS.body_bytes:
-                    email_data["html_body"] = decoded
-                break
+            selected_html = self._extract_html_body(content)
+            if selected_html is not None:
+                email_data["html_body"] = selected_html
         return email_data
 
     @staticmethod
@@ -2031,7 +2260,7 @@ class EmailClient:
         total_chunks: int,
         timeout: float = 30.0,
     ) -> dict[str, datetime]:
-        """Fetch INTERNALDATE for a single chunk of UIDs."""
+        """Fetch INTERNALDATE for the returned UIDs in one chunk."""
         uid_list = ",".join(uid.decode() if isinstance(uid, bytes) else uid for uid in chunk)
         chunk_start = time.perf_counter()
         response = await asyncio.wait_for(
@@ -2044,26 +2273,28 @@ class EmailClient:
 
         expected_uids = {uid.decode() if isinstance(uid, bytes) else uid for uid in chunk}
         chunk_dates: dict[str, datetime] = {}
-        for item in data:
-            if not isinstance(item, bytes) or b"INTERNALDATE" not in item:
-                continue
-            uid_match = re.search(rb"UID (\d+)", item)
-            date_match = re.search(rb'INTERNALDATE "([^"]+)"', item)
-            if uid_match is None or date_match is None:
-                raise MetadataProviderObservationError("Provider returned invalid INTERNALDATE metadata")
-            uid = uid_match.group(1).decode()
-            if uid not in expected_uids or uid in chunk_dates:
-                raise MetadataProviderObservationError("Provider returned invalid INTERNALDATE metadata")
+        error = "Provider returned invalid INTERNALDATE metadata"
+        for _, attributes in _metadata_fetch_rows(data, error):
+            uid = _metadata_fetch_uid(attributes, error)
+            date = attributes.get(b"INTERNALDATE")
+            if (
+                uid not in expected_uids
+                or uid in chunk_dates
+                or not isinstance(date, bytes)
+                or not date.startswith(b'"')
+            ):
+                raise MetadataProviderObservationError(error)
             try:
-                date_str = date_match.group(1).decode("ascii").strip()
+                date_str = date[1:-1].decode("ascii").strip()
                 chunk_dates[uid] = datetime.strptime(date_str, "%d-%b-%Y %H:%M:%S %z")
             except (UnicodeDecodeError, ValueError) as exc:
-                raise MetadataProviderObservationError("Provider returned invalid INTERNALDATE metadata") from exc
-        if set(chunk_dates) != expected_uids:
-            raise MetadataProviderObservationError("Provider returned incomplete INTERNALDATE metadata")
+                raise MetadataProviderObservationError(error) from exc
 
+        # UID FETCH can succeed while omitting expunged UIDs (RFC 3501 §6.4.8).
         if total_chunks > 1:
-            logger.info(f"Fetched dates chunk {chunk_num}/{total_chunks}: {len(chunk)} UIDs in {chunk_elapsed:.2f}s")
+            logger.info(
+                f"Fetched dates chunk {chunk_num}/{total_chunks}: {len(chunk_dates)} UIDs in {chunk_elapsed:.2f}s"
+            )
 
         return chunk_dates
 
@@ -2071,7 +2302,7 @@ class EmailClient:
         self,
         imap: aioimaplib.IMAP4_SSL | aioimaplib.IMAP4,
         email_ids: list[bytes] | list[str],
-        chunk_size: int = 500,
+        chunk_size: int = _METADATA_UID_FETCH_CHUNK_SIZE,
     ) -> dict[str, datetime]:
         """Batch fetch INTERNALDATE for all UIDs in sequential chunks.
 
@@ -2211,8 +2442,8 @@ class EmailClient:
     ) -> dict[str, str]:
         """Batch fetch the From header for all UIDs (chunked, sequential), for allowlist filtering.
 
-        Returns {uid: raw From header}. Fetches only HEADER.FIELDS (FROM) to stay light and reuses
-        _parse_headers (which tolerates a From-only header block).
+        Returns {uid: raw From header} for UIDs with a FETCH row. A row that
+        cannot establish its UID or sender header fails the fetch.
         """
         if not email_ids:
             return {}
@@ -2228,24 +2459,19 @@ class EmailClient:
             fetch_response = await imap.uid("fetch", uid_list, f"BODY.PEEK[HEADER.FIELDS (FROM)]{partial}")
             _raise_for_imap_command_failure(fetch_response, f"FETCH From headers for {len(chunk)} UIDs")
             _, data = fetch_response
-            for i, item in enumerate(data):
-                if not isinstance(item, bytes) or b"BODY[HEADER" not in item:
-                    continue
-                uid_match = re.search(rb"UID (\d+)", item)
-                if uid_match and i + 1 < len(data) and isinstance(data[i + 1], bytearray):
-                    raw_headers = bytes(data[i + 1])
-                    budget.add(raw_headers)
-                    meta = self._parse_headers(uid_match.group(1).decode(), raw_headers)
-                    if meta:
-                        senders[meta["email_id"]] = meta["from"]
-                elif i + 2 < len(data) and isinstance(data[i + 1], bytearray):
-                    uid_after = re.search(rb"UID (\d+)", data[i + 2]) if isinstance(data[i + 2], bytes) else None
-                    if uid_after:
-                        raw_headers = bytes(data[i + 1])
-                        budget.add(raw_headers)
-                        meta = self._parse_headers(uid_after.group(1).decode(), raw_headers)
-                        if meta:
-                            senders[meta["email_id"]] = meta["from"]
+            requested = set(str_ids)
+            error = "Provider returned invalid sender metadata"
+            for _, attributes in _metadata_fetch_rows(data, error):
+                uid = _metadata_fetch_uid(attributes, error)
+                literal = attributes.get(_FETCH_FROM)
+                if uid not in requested or uid in senders or not isinstance(literal, bytearray):
+                    raise MetadataProviderObservationError(error)
+                raw_headers = bytes(literal)
+                budget.add(raw_headers)
+                metadata = self._parse_headers(uid, raw_headers)
+                if metadata is None:
+                    raise MetadataProviderObservationError(error)
+                senders[uid] = metadata["from"]
         return senders
 
     async def _enforce_sender_allowlist(
@@ -2337,6 +2563,17 @@ class EmailClient:
         return uidvalidity, uidnext
 
     @staticmethod
+    def _parse_select_exists(response: object) -> int | None:
+        if not isinstance(response, tuple) or len(response) < 2 or not isinstance(response[1], list | tuple):
+            return None
+        for raw in reversed(response[1]):
+            if isinstance(raw, bytes | bytearray):
+                match = re.fullmatch(rb"(?:\* )?([0-9]{1,10}) EXISTS", raw.strip(), re.IGNORECASE)
+                if match is not None:
+                    return int(match[1])
+        return None
+
+    @staticmethod
     def _parse_mailbox_state(response: Any) -> MailboxState:
         """Parse a STATUS response that includes every qualification field.
 
@@ -2350,48 +2587,63 @@ class EmailClient:
             raise RuntimeError("STATUS mailbox did not return required bounded state")
         return MailboxState(uidvalidity=uidvalidity, uidnext=uidnext, message_count=message_count)
 
+    @staticmethod
+    def _inventory_response_uids(response: aioimaplib.Response, sequences: range | None) -> Iterator[str]:
+        _raise_for_imap_command_failure(response, "FETCH mailbox UID inventory")
+        _, data = response
+        error = "Provider returned invalid UID inventory"
+        seen_sequences: set[int] = set()
+        for raw_sequence, attributes in _metadata_fetch_rows(data, error, legacy_inventory=sequences is None):
+            uid = _metadata_fetch_uid(attributes, error)
+            if sequences is not None:
+                if _FETCH_UID_NUMBER.fullmatch(raw_sequence) is None:
+                    raise MetadataProviderObservationError(error)
+                sequence = int(raw_sequence)
+                if sequence not in sequences or sequence in seen_sequences:
+                    raise MetadataProviderObservationError(error)
+                seen_sequences.add(sequence)
+            yield uid
+
     async def _fetch_uid_inventory(
         self,
         imap: aioimaplib.IMAP4_SSL | aioimaplib.IMAP4,
         *,
         maximum_uids: int,
+        message_count: int | None = None,
     ) -> list[str]:
-        """Return every UID from ``UID FETCH 1:* (UID)`` without reading headers.
+        """Read actual mailbox membership without relying on the search index.
 
-        Used when STATUS and SELECT omit UIDNEXT or UIDVALIDITY. Coverage is
-        the inventory itself: a gap left by an expunge stays in the UID set and
-        is not turned into ``max(uid) + 1``. The list is not truncated, because
-        a partial inventory cannot prove that every message was observed.
+        With a known count, sequence-number FETCH keeps each response bounded.
+        Otherwise use a single UID FETCH. Expunge gaps in the UID set are not
+        allocation counters, and a partial inventory cannot prove coverage.
         """
-
         if maximum_uids < 1:
             raise ValueError("Metadata UID inventory limit is invalid")
-        response = await imap.uid("fetch", "1:*", "(UID)")
-        _raise_for_imap_command_failure(response, "FETCH mailbox UID inventory")
-        _, data = response
-        if not isinstance(data, list | tuple):
-            raise MetadataProviderObservationError("Provider returned invalid UID inventory")
-        found: list[str] = []
-        seen: set[str] = set()
-        for item in data:
-            if isinstance(item, bytearray):
-                raw = bytes(item)
-            elif isinstance(item, bytes):
-                raw = item
+        limit_message = f"query_too_broad: metadata search exceeded {maximum_uids} candidate UIDs"
+        if message_count is not None and message_count > maximum_uids:
+            raise MetadataQueryTooBroadError(limit_message)
+
+        batches = (
+            (None,)
+            if message_count is None
+            else (
+                range(start, min(start + _METADATA_UID_FETCH_CHUNK_SIZE, message_count + 1))
+                for start in range(1, message_count + 1, _METADATA_UID_FETCH_CHUNK_SIZE)
+            )
+        )
+        found: dict[str, None] = {}
+        for batch in batches:
+            if batch is None:
+                response = await imap.uid("fetch", "1:*", "(UID)")
             else:
-                continue
-            for match in re.finditer(rb"\bUID\s+([1-9][0-9]*)\b", raw):
-                token = match.group(1).decode("ascii")
-                value = int(token)
-                if value > MAX_IMAP_UID or token in seen:
+                response = await imap.fetch(f"{batch.start}:{batch.stop - 1}", "(UID)")
+            for uid in self._inventory_response_uids(response, batch):
+                if uid in found:
                     raise MetadataProviderObservationError("Provider returned invalid UID inventory")
-                seen.add(token)
-                found.append(token)
+                found[uid] = None
                 if len(found) > maximum_uids:
-                    raise MetadataQueryTooBroadError(
-                        f"query_too_broad: metadata search exceeded {maximum_uids} candidate UIDs"
-                    )
-        return found
+                    raise MetadataQueryTooBroadError(limit_message)
+        return list(found)
 
     async def _status_mailbox(
         self,
@@ -2455,8 +2707,8 @@ class EmailClient:
         A server that omits UIDNEXT or UIDVALIDITY does not get ``UID SEARCH``
         as its membership source. Some of those servers accept SEARCH and then
         return an empty set for a mailbox that has messages. The UID inventory
-        is the coverage evidence instead. Hosts that return both qualification
-        fields keep SEARCH, including a genuinely empty result.
+        is the coverage evidence instead. A qualified SEARCH result that
+        exceeds MESSAGES also requires a mailstore inventory.
         """
 
         if state.uidnext is None or state.uidvalidity is None:
@@ -2466,7 +2718,12 @@ class EmailClient:
         search_response = await imap.uid_search("ALL", charset=None)
         _raise_for_imap_command_failure(search_response, f"SEARCH mailbox {mailbox}")
         _, messages = search_response
-        return _normalize_search_uids(messages, maximum_uids=maximum_uids)
+        search_uids = _normalize_search_uids(messages, maximum_uids=maximum_uids)
+        if len(search_uids) > state.message_count:
+            if state.message_count == 0:
+                return []
+            return await self._fetch_uid_inventory(imap, maximum_uids=maximum_uids, message_count=state.message_count)
+        return search_uids
 
     async def get_mailbox_state(self, mailbox: str = "INBOX") -> MailboxState:
         """Read the small provider state needed to qualify a complete projection."""
@@ -2801,14 +3058,22 @@ class EmailClient:
                 logger.warning("No messages returned from search")
                 return 0, []
             logger.info(f"Found {len(email_ids)} email IDs")
+            select_exists = self._parse_select_exists(select_response)
+            nonempty_all = search_criteria == ["ALL"] and select_exists is not None and select_exists > 0
             header_budget = _MetadataHeaderBudget()
 
             # Sender allowlist: filter candidates BEFORE sorting/pagination so total + pages stay honest.
             if allowed_senders:
                 uid_senders = await self._batch_fetch_senders(imap, email_ids, header_budget=header_budget)
-                if any(uid not in uid_senders for uid in email_ids):
-                    raise RuntimeError("Provider returned incomplete sender metadata")
-                email_ids = [uid for uid in email_ids if sender_allowed(uid_senders.get(uid, ""), allowed_senders)]
+                if uid_senders.keys() - set(email_ids):
+                    raise MetadataProviderObservationError("Provider returned invalid sender metadata")
+                missing_sender_count = len(email_ids) - len(uid_senders)
+                if missing_sender_count:
+                    if nonempty_all and not uid_senders:
+                        raise RuntimeError("Provider returned incomplete sender metadata")
+                    logger.warning("Skipping {} UID SEARCH candidates with no sender FETCH row", missing_sender_count)
+                    email_ids = [uid for uid in email_ids if uid in uid_senders]
+                email_ids = [uid for uid in email_ids if sender_allowed(uid_senders[uid], allowed_senders)]
                 logger.info(f"Sender allowlist active: {len(email_ids)} of {len(uid_senders)} match")
                 if not email_ids:
                     return 0, []
@@ -2820,11 +3085,21 @@ class EmailClient:
 
             requested_uid_set = set(email_ids)
             returned_uid_set = set(uid_dates)
-            if returned_uid_set != requested_uid_set:
-                missing_date_count = len(requested_uid_set - returned_uid_set)
+            if returned_uid_set - requested_uid_set:
                 raise MetadataProviderObservationError(
-                    f"Provider returned incomplete INTERNALDATE metadata for {missing_date_count} UIDs"
+                    "Provider returned invalid INTERNALDATE metadata: unexpected UID"
                 )
+            missing = requested_uid_set - returned_uid_set
+            if missing:
+                # EXISTS describes the selected mailbox, not the allowlisted subset.
+                if nonempty_all and not allowed_senders and not returned_uid_set:
+                    raise MetadataProviderObservationError(
+                        f"Provider returned incomplete INTERNALDATE metadata for {len(missing)} UIDs"
+                    )
+                logger.warning("Skipping {} UID SEARCH candidates with no INTERNALDATE FETCH row", len(missing))
+                email_ids = [uid for uid in email_ids if uid in returned_uid_set]
+                if not email_ids:
+                    return 0, []
 
             if before_utc is not None or since_utc is not None:
                 candidate_count = len(email_ids)
@@ -2838,27 +3113,11 @@ class EmailClient:
                 if not email_ids:
                     return 0, []
 
-            # Keep UID SEARCH results as the source of truth and require
-            # INTERNALDATE for exact provider-compatible ordering.
-            if order == "desc":
-                sorted_uids = sorted(
-                    (uid.decode() if isinstance(uid, bytes) else uid for uid in email_ids),
-                    key=lambda uid: (
-                        uid_dates.get(uid) is not None,
-                        uid_dates.get(uid) or datetime.min.replace(tzinfo=UTC),
-                        _uid_sort_key(uid),
-                    ),
-                    reverse=True,
-                )
-            else:
-                sorted_uids = sorted(
-                    (uid.decode() if isinstance(uid, bytes) else uid for uid in email_ids),
-                    key=lambda uid: (
-                        uid_dates.get(uid) is None,
-                        uid_dates.get(uid) or datetime.max.replace(tzinfo=UTC),
-                        _uid_sort_key(uid),
-                    ),
-                )
+            sorted_uids = sorted(
+                email_ids,
+                key=lambda uid: (uid_dates[uid], _uid_sort_key(uid)),
+                reverse=order == "desc",
+            )
 
             # Paginate
             start = (page - 1) * page_size
@@ -2962,6 +3221,7 @@ class EmailClient:
         *,
         enable_pgp_decryption: bool = False,
         include_html: bool = False,
+        include_attachment_details: bool = False,
     ) -> dict[str, Any] | None:
         del mark_as_read  # Compatibility argument; the application owns the mutation.
         validate_imap_uid(email_id)
@@ -3010,6 +3270,7 @@ class EmailClient:
                     decrypted_content=view.content if view.pgp_status == "decrypted" else None,
                     include_calendar=True,
                     include_html=include_html and view.pgp_status is None,
+                    include_attachment_details=include_attachment_details,
                 )
                 if view.pgp_status is not None:
                     email_data["pgp_status"] = view.pgp_status
@@ -3039,6 +3300,7 @@ class EmailClient:
         allowed_senders: list[str] | None = None,
         *,
         enable_pgp_decryption: bool = False,
+        attachment_id: str | None = None,
     ) -> dict[str, Any]:
         """Fetch a specific attachment without performing a filesystem write.
 
@@ -3048,6 +3310,7 @@ class EmailClient:
             mailbox: The mailbox to search in (default: "INBOX").
             allowed_senders: Optional sender allowlist; when set, a non-allowed sender's
                 message is treated as not found and its body is never fetched.
+            attachment_id: Optional exact selector from the current MIME view.
 
         Returns:
             A dictionary with download result information.
@@ -3087,9 +3350,13 @@ class EmailClient:
 
             # Use the same roots as the list, including single-part messages,
             # without allowing a nested attachment to shadow a listed filename.
-            part = self._find_attachment_part(view.content, attachment_name, signed_content_only=decrypted)
+            part = self._find_attachment_part(
+                view.content, attachment_name, signed_content_only=decrypted, attachment_id=attachment_id
+            )
             attachment_data = self._attachment_content(part) if part is not None else None
             if attachment_data is None:
+                if attachment_id is not None:
+                    raise ValueError("Attachment not available for this attachment_id and attachment_name")
                 if decrypted:
                     raise ValueError("Attachment not found in decrypted email")
                 msg = f"Attachment '{attachment_name}' not found in email {email_id}"
@@ -3359,6 +3626,7 @@ class EmailClient:
         reply_to: str | None = None,
         *,
         extra_parts: list[Message] | None = None,
+        sender_override: tuple[str, str] | None = None,
     ) -> MIMEText | MIMEMultipart:
         """Compose an email message without sending it.
 
@@ -3375,7 +3643,7 @@ class EmailClient:
         source parts) into the same multipart container as file attachments. It is
         keyword-only so existing positional call sites keep their meaning.
         """
-        envelope_sender = self.envelope_sender
+        envelope_sender = self.envelope_sender if sender_override is None else sender_override[1]
 
         if attachments or extra_parts:
             msg = self._create_message_with_attachments(body, html, attachments, extra_parts)
@@ -3391,7 +3659,7 @@ class EmailClient:
 
         # The sender mailbox was formatted from structured identity fields at
         # construction time; do not parse the RFC 5322 header to recover it.
-        msg["From"] = self.sender
+        msg["From"] = self.sender if sender_override is None else _format_sender(*sender_override)
         msg["To"] = ", ".join(recipients)
 
         # Add CC header if provided (visible to recipients)
@@ -3446,6 +3714,7 @@ class EmailClient:
         reply_to: str | None = None,
         *,
         extra_parts: list[Message] | None = None,
+        sender_override: tuple[str, str] | None = None,
     ) -> DeliveryMutationOutcome:
         """Run one SMTP transaction and preserve phase-specific delivery evidence."""
         msg = self.compose_message(
@@ -3461,11 +3730,12 @@ class EmailClient:
             False,
             reply_to,
             extra_parts=extra_parts,
+            sender_override=sender_override,
         )
         all_recipients = [*recipients, *(cc or []), *(bcc or [])]
         envelope_recipients = [email.utils.parseaddr(recipient)[1] for recipient in all_recipients]
         # RFC 5321 reverse-path is an addr-spec, not an RFC 5322 name-addr.
-        envelope_sender = self.envelope_sender
+        envelope_sender = self.envelope_sender if sender_override is None else sender_override[1]
 
         async def submit(smtp: aiosmtplib.SMTP) -> DeliveryMutationOutcome:  # noqa: C901
             utf8_required = (
@@ -3510,6 +3780,7 @@ class EmailClient:
             if smtp.supports_extension("size"):
                 mail_options.insert(0, f"SIZE={len(message_bytes)}")
 
+            self._check_mutation_authority()
             try:
                 await smtp.mail(
                     envelope_sender,
@@ -3587,6 +3858,8 @@ class EmailClient:
 
             try:
                 self._check_mutation_authority()
+            except SenderPolicyDeniedError:
+                raise
             except PermissionError:
                 for accepted_index in accepted_indexes:
                     outcomes[accepted_index] = TargetMutationOutcome(

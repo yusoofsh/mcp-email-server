@@ -1,8 +1,9 @@
-# Transports
+---
+title: "Email MCP Transports: Local Stdio, SSE, and Streamable HTTP"
+description: "Choose local stdio or configure SSE and Streamable HTTP. Review host and origin checks, reverse proxies, and CLI options before network use."
+---
 
-> **Version scope:** Managed startup and the embedded React UI on this page are
-> Local Email App V2 behavior. See [Version availability](getting-started.md#version-availability)
-> before using these commands with a PyPI installation.
+# Transports
 
 mcp-email-server supports stdio, SSE, and Streamable HTTP transports. Use stdio
 for a local MCP client unless a network transport is specifically required.
@@ -52,6 +53,11 @@ list (an explicit replacement), `''` (read-only), or `inherit` (global defaults)
 Omitting it on add inherits; omitting it on update leaves the existing override
 unchanged. Neither recipient nor sender policy is replaced by these grants.
 Read-only here means explicit empty grants, not a separate boolean setting.
+
+Use repeatable `--allowed-from-address` options on `account add` or `account update` to set
+sender aliases. Each value is a `pattern` or `Display Name <pattern>`. On update, the values
+replace the list; `--clear-allowed-from-addresses` restores primary-only sending. See
+[sender addresses](configuration.md#sender-addresses) for examples and matching rules.
 
 Both account commands also accept `--drafts-mailbox 'Exact mailbox name'`.
 Omission on add uses special-use Drafts discovery; omission on update preserves
@@ -181,6 +187,12 @@ Connect the MCP client to:
 ```text
 http://localhost:9557/mcp
 ```
+
+Starting with MCP Python SDK 1.30.0, a stateful Streamable HTTP session with no
+open `GET` stream and no request in flight expires after 30 minutes
+(`session_idle_timeout=1800`). The next request with that session ID
+receives `404 Session not found`; the client must run `initialize` again. Each
+process allows up to 10,000 concurrent stateful sessions (`max_sessions=10_000`).
 
 The host and port can also be supplied as defaults through environment
 variables:

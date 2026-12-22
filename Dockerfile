@@ -35,8 +35,8 @@ LABEL org.opencontainers.image.source="https://github.com/yusoofsh/mcp-email-ser
       org.opencontainers.image.description="Email MCP with FastMCP OAuth and Argon2id local login" \
       org.opencontainers.image.licenses="BSD-3-Clause" \
       org.opencontainers.image.revision="${VCS_REF}"
-RUN apt-get update && apt-get install -y --no-install-recommends tini \
- && apt-get install -y --no-install-recommends --only-upgrade openssl tzdata \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+ && apt-get install -y --no-install-recommends tini \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 mcp && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data mcp \
  && mkdir -p /data/auth /data/mail /data/downloads \
@@ -48,6 +48,7 @@ RUN find /usr/local/lib/python3.13/site-packages -mindepth 1 -maxdepth 1 \
          -o -name 'pkg_resources' -o -name '_distutils_hack' \
          -o -name 'distutils-precedence.pth' \) \
       -exec rm -rf '{}' + \
+ && rm -rf /usr/local/lib/python3.13/ensurepip \
  && rm -f /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.13 \
           /usr/local/bin/easy_install /usr/local/bin/easy_install-3.13
 COPY --from=email-builder /opt/email /opt/email

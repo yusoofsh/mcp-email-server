@@ -1,3 +1,8 @@
+---
+title: "MCP Events for new email"
+description: "Subscribe to new-mail events from the remote Email MCP and learn how grants, polling, and stored records behave."
+---
+
 # MCP Events
 
 The remote FastMCP front end advertises `events/list`, `events/subscribe`, `events/unsubscribe`, and `capabilities.events`. The `email.received` event requires string `account_name` for an account with `can_receive=true`. Payloads contain only `account_name` and `email_id`; existing read tools retrieve content. Metadata polling does not mark mail read or send messages.

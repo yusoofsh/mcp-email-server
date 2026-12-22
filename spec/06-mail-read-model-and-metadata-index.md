@@ -88,8 +88,13 @@ handled by the rules below for every host. The hostname does not select a
 search strategy.
 
 When `UIDNEXT` or `UIDVALIDITY` is unknown, mailbox membership for a snapshot
-comes from `UID FETCH 1:* (UID)`, not from `UID SEARCH`. The inventory may
-contain gaps left by expunged messages. An exact result requires the inventory
+comes from `UID FETCH 1:* (UID)`, not from `UID SEARCH`. With both fields
+present, use `UID SEARCH ALL` unless its validated result contains more UIDs
+than `STATUS MESSAGES`. In that case read the mailstore UID inventory using
+bounded sequence-number `FETCH` batches; each inventory row must identify a
+unique UID and an unrepeated sequence number within its batch. `MESSAGES 0`
+requires no inventory command. The inventory may contain gaps left by expunged
+messages. An exact result requires the inventory
 length to equal `MESSAGES`, every UID to lie in the IMAP range, and header plus
 `INTERNALDATE` evidence for every inventoried UID, all inside the existing row,
 byte, and time bounds. A short inventory, a failed batch, or a mailbox above
@@ -156,8 +161,8 @@ message-header value and can differ from `INTERNALDATE`.
 Base IMAP `BEFORE` and `SINCE` disregard the time and timezone components of
 `INTERNALDATE`, so they are conservative pushdowns rather than exact datetime
 predicates. The provider widens their calendar dates enough to include every
-accepted `INTERNALDATE` offset, fetches complete `INTERNALDATE` evidence for the
-bounded candidates, and reapplies the exact interval before total calculation,
+accepted `INTERNALDATE` offset, fetches `INTERNALDATE` for the bounded
+candidates, and reapplies the exact interval before total calculation,
 ordering, and pagination. At a representable datetime edge where a widened date
 cannot be formed, the provider omits that coarse criterion and relies on the
 exact residual predicate. Candidate or evidence limits fail explicitly rather
@@ -188,6 +193,21 @@ required, and rejected above a strict ceiling before metadata fetch. Basic IMAP
 SEARCH has the documented pre-cardinality residual: it receives a command
 deadline and its complete UID response is size/count checked immediately before
 any further work.
+
+On the live listing path, an `OK` sender or `INTERNALDATE` FETCH may omit
+untagged rows for search candidates that no longer exist (RFC 3501 §6.4.8).
+Log the omitted count without UIDs or message data and exclude those candidates
+before filtering, sorting, and pagination. A non-`OK` command, a malformed row,
+a missing field in a returned row, or an unrequested or duplicate UID fails the
+observation. Read UID and the requested data from top-level FETCH attributes;
+well-formed extension attributes do not affect the result. Accept both atom and
+quoted `FROM` section names and a UID arriving after the header literal.
+For an `ALL` query, an entirely omitted sender fetch fails if `SELECT` reported
+positive `EXISTS`. The same check applies to `INTERNALDATE` only when no sender
+allowlist is active; the date fetch over allowlisted UIDs can legitimately return
+no rows even while other messages exist. Every UID selected for the final page
+still requires a header row. Snapshot and delta coverage still require header
+and `INTERNALDATE` evidence for every inventoried UID.
 
 Headers, address lists, subjects, snippets, flags, provider errors, and aggregate
 serialized results each have limits. RFC 5322 To and Cc fields are parsed as
@@ -223,18 +243,25 @@ Body reads:
 - enforce a running UTF-8 body-byte budget in the provider adapter before each
   result is retained, then independently revalidate per-message and aggregate
   bytes at the application response boundary;
-- when `include_html` is true, return the complete decoded markup of the first
-  nonblank `text/html` part in traversal order as `html_body`, independent of the
-  plain-text body window. Skip attachments and all encapsulated `message/*`
-  subtrees. For `multipart/related`, only visit the `start` root (first child if
-  `start` is absent; no root if it does not match). Preserve the decoded text
-  without sanitizing, trimming, or merging parts;
-- omit `html_body` if not requested, no eligible part exists, the selected part
-  cannot be represented within 1 MiB of UTF-8, or the message has a recognized
-  OpenPGP/MIME status. If the selected part cannot be returned, keep the email
-  item and do not select another HTML part. The 1 MiB limit applies separately
-  to each returned body format; count both toward the 50 MiB aggregate body
-  budget and serialized result limits;
+- when `include_html` is true, select decoded, nonblank `text/html` parts for
+  `html_body`, independently of the plain-text body window and link selection.
+  Prune attachment, `message/*`, and `multipart/encrypted` subtrees. In
+  `multipart/related`, visit only the first child matching `start`, or the first
+  child if `start` is absent; an unmatched `start` yields nothing. In
+  `multipart/signed`, visit only the first child. In `multipart/alternative`,
+  try direct children in reverse order and select the first subtree that yields
+  nonblank HTML; skip empty candidates and use only the selected subtree. Visit
+  the children of other multipart containers in MIME order;
+- return one selected part exactly as decoded. For multiple parts, concatenate
+  the exact decoded strings in MIME order with `"".join(parts)`, without
+  sanitizing or normalizing them. Count UTF-8 bytes as the parts are consumed;
+  omit `html_body` if it was not requested, no eligible part exists, any selected
+  part cannot be encoded as UTF-8, the combined size exceeds 1 MiB, or the
+  message has a recognized OpenPGP/MIME status. An encoding or size failure
+  after selection omits the whole field without truncating it or falling back
+  to another alternative. Keep the email item and plain-text body. The 1 MiB
+  limit applies separately to each returned body format; count both toward the
+  50 MiB aggregate body budget and serialized result limits;
 - expose ordered `{text, url}` observations from HTML body anchors, even when
   plain text supplies the body; only the root selected by `start` (first child
   when omitted) contributes links inside `multipart/related`. Preserve the
@@ -410,8 +437,28 @@ returns a bounded cleanup warning without deleting an unverified path.
 Attachment lookup MUST use the same attachment-root traversal as body retrieval:
 include a named top-level single-part attachment and prune attachment subtrees.
 A nested file inside an attached message or multipart entity MUST NOT shadow an
-outer listed filename. Exact filenames take precedence over NFC-normalized
-fallback matches; identical duplicate names retain first-match ordering.
+outer listed filename. Without an `attachment_id`, exact filenames take precedence
+over NFC-normalized fallback matches; identical duplicate names retain first-match
+ordering.
+
+`get_emails_content` retains its `attachments` filename list. Only when
+`include_attachment_details` is true, also return `attachment_details` with one
+entry per listed filename, in the same traversal order (including duplicates).
+Each entry has `attachment_id`, `filename`, `mime_type`, and the untrusted MIME
+`content_id` header value if present. The Content-ID is observation metadata,
+not a selector. MIME body leaves, unnamed attachment roots, and descendants of
+attachment roots do not consume attachment IDs. Details count toward the same
+aggregate header and serialized-result budgets as the rest of the content result.
+
+An ID encodes the MIME view (`outer` or `decrypted`) and the one-based listed
+attachment ordinal (for example `outer:2`). It is scoped to the same account,
+mailbox, UID and MIME view. Both attachment tools accept the optional ID with the
+required `attachment_name`, which is also used for download destination preflight.
+Omitting the ID or passing JSON `null` uses filename-only lookup. When an ID is
+supplied, the selector MUST match the current MIME view, an
+existing listed attachment, and its exact filename. A malformed or unmatched
+selector fails without falling back to filename lookup or materializing bytes.
+
 Leaf attachments return decoded payload bytes. A `message/rfc822` attachment
 exports its encapsulated message without the wrapper; a named multipart
 attachment exports its content headers and complete MIME tree without outer
@@ -428,7 +475,6 @@ blob resource with filename metadata, MIME type, exact size, an opaque response
 URI, and the original decoded bytes. The blob appears exactly once and the
 canonical complete MCP result must fit the existing global serialized-result
 ceiling; there is no second configurable or attachment-specific inline limit.
-`download_attachment` remains unchanged.
 
 ## Index Writes and Failures
 
@@ -451,8 +497,12 @@ catalog authority or secret binding state.
 2. UIDVALIDITY changes prevent prior-epoch rows from answering current queries.
 3. Exact totals require fresh qualified complete coverage; partial absence never
    deletes or proves absence. Datetime-filtered totals and pages apply the exact
-   timezone-aware `[since, before)` interval to complete `INTERNALDATE` evidence
-   after conservative IMAP date search and before ordering or pagination.
+   timezone-aware `[since, before)` interval to `INTERNALDATE` evidence for every
+   remaining candidate after conservative IMAP date search and before ordering
+   or pagination. Live listings drop omitted FETCH rows, reject malformed rows
+   and contradictory empty fetches, and compute totals after those checks.
+   Snapshot refresh switches to the bounded sequence inventory when SEARCH
+   exceeds `MESSAGES`, and still requires evidence for every inventoried UID.
 4. Candidate UID count, fetch batches, headers, bodies, parser work, errors, and
    serialized results have enforced ceilings, including direct service calls.
 5. Body reads use PEEK, preserve input order, and return per-item outcomes for up
@@ -481,7 +531,10 @@ catalog authority or secret binding state.
    pre-pagination `all` and `any` filtering for semantic-name inputs.
 10. Embedded attachment content preserves filename, MIME type, size, opaque URI,
     and bytes exactly once; its independent default-off policy and global
-    serialized-result ceiling are proven without writing a local file.
+    serialized-result ceiling are proven without writing a local file. Opt-in
+    attachment details preserve list order; explicit selectors fetch each of
+    several identically named parts via both tools and never fall back to a name
+    match when invalid or inconsistent with the current view.
 11. Non-ASCII SEARCH defaults to `auto`: synchronizing UTF-8 literals on every
     host except `imap.qq.com`, which uses quoted UTF-8 strings. Explicit
     `literal`, `quoted`, and `auto` overrides remain available. Quoted mode
@@ -530,5 +583,8 @@ catalog authority or secret binding state.
     exceptions, component and attachment isolation, character decoding and
     unfolding, URL and field bounds, forwarding parity, and decrypted no-spill
     behavior.
-15. Opt-in HTML body tests cover MIME selection, exact decoded text, omission,
-    independence from the plain-text window, batch bounds, and PGP isolation.
+15. Opt-in HTML body tests cover untouched single-part markup, ordered
+    concatenation across inline attachments, MIME pruning, last eligible
+    alternative selection (including empty candidates), and whole-field omission
+    without fallback on UTF-8 encoding or combined byte-limit failure. Cover
+    plain-text and link independence, batch bounds, and OpenPGP/MIME isolation.

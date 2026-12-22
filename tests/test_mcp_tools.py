@@ -131,6 +131,7 @@ class TestMcpTools:
                 "account_type": "email",
                 "description": "",
                 "email_address": "test@example.com",
+                "allowed_from_addresses": [],
                 "can_receive": True,
                 "can_send": True,
             },
@@ -139,6 +140,7 @@ class TestMcpTools:
                 "account_type": "provider",
                 "description": "",
                 "email_address": None,
+                "allowed_from_addresses": [],
                 "can_receive": False,
                 "can_send": False,
             },
@@ -1438,6 +1440,26 @@ async def test_set_email_tags_maps_semantic_add_remove_command(operation: str) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["get_attachment_content", "download_attachment"])
+@pytest.mark.parametrize("attachment_id", ["null", "  null "])
+async def test_mcp_rejects_strings_that_would_coerce_to_an_omitted_attachment_id(
+    tool_name: str, attachment_id: str
+) -> None:
+    with patch.object(app_module, f"{tool_name}_command", AsyncMock()) as handler:
+        with pytest.raises(ValueError, match="Invalid attachment_id"):
+            await app_module.mcp.call_tool(
+                tool_name,
+                {
+                    "account_name": "work",
+                    "email_id": "7",
+                    "attachment_name": "image.png",
+                    "attachment_id": attachment_id,
+                },
+            )
+    handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_get_attachment_content_returns_one_content_only_opaque_blob_resource() -> None:
     payload = AttachmentPayload("7", "report.pdf", "application/pdf", b"pdf-bytes")
     command_handler = AsyncMock(return_value=payload)
@@ -1501,6 +1523,34 @@ async def test_get_attachment_content_enforces_global_serialized_result_limit(
         else:
             with pytest.raises(ValueError, match="global result limit"):
                 await get_attachment_content("work", "7", "report.pdf")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ceiling", "should_encode"), [(7, False), (8, True), (9, True)])
+async def test_get_attachment_content_checks_base64_length_before_encoding(
+    monkeypatch: pytest.MonkeyPatch,
+    ceiling: int,
+    should_encode: bool,
+) -> None:
+    # Four raw bytes encode to eight Base64 bytes; the complete JSON is larger.
+    payload = AttachmentPayload("7", "report.pdf", "application/pdf", b"pdf!")
+    monkeypatch.setattr(
+        limits_module,
+        "APPLICATION_LIMITS",
+        replace(APPLICATION_LIMITS, serialized_response_bytes=ceiling),
+    )
+
+    with (
+        patch("mcp_email_server.app.get_attachment_content_command", AsyncMock(return_value=payload)),
+        patch.object(app_module, "base64", wraps=app_module.base64) as encoder,
+        pytest.raises(ValueError, match=r"^serialized attachment content exceeds the global result limit$"),
+    ):
+        await get_attachment_content("work", "7", "report.pdf")
+
+    if should_encode:
+        encoder.b64encode.assert_called_once_with(payload.content)
+    else:
+        encoder.b64encode.assert_not_called()
 
 
 @pytest.mark.asyncio

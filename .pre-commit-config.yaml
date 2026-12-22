@@ -6,6 +6,12 @@ repos:
       - id: check-merge-conflict
       - id: check-toml
       - id: check-yaml
+        exclude: ^mkdocs\.yml$
+      # MkDocs uses a Python function tag for the Mermaid fence formatter.
+      - id: check-yaml
+        name: check MkDocs YAML syntax
+        files: ^mkdocs\.yml$
+        args: [--unsafe]
       - id: end-of-file-fixer
       - id: trailing-whitespace
 
@@ -22,5 +28,6 @@ repos:
         name: prettier
         entry: prettier --write --ignore-unknown
         language: node
+        language_version: "24.9.0"
         additional_dependencies: [prettier@3.8.3]
         types_or: [json, yaml, markdown]
