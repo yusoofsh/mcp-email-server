@@ -2,11 +2,12 @@ import { useState } from 'react'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
+import { en } from '../i18n/en'
 import { ALL_MUTATIONS, grantSummary, MutationGrants } from './MutationGrants'
 
 function Editor() {
   const [grants, setGrants] = useState([...ALL_MUTATIONS])
-  return <><MutationGrants id="test" value={grants} onChange={setGrants} /><output>{grantSummary(grants)}</output></>
+  return <><MutationGrants id="test" value={grants} onChange={setGrants} /><output>{grantSummary(grants, en)}</output></>
 }
 
 test('presets edit only the fixed grants and checkboxes derive the preset', async () => {
@@ -23,7 +24,7 @@ test('presets edit only the fixed grants and checkboxes derive the preset', asyn
   await user.click(screen.getByRole('checkbox', { name: /Append/ }))
   expect(preset).toHaveValue('custom')
   await user.selectOptions(preset, 'readonly')
-  expect(screen.getByRole('status')).toHaveTextContent('Read only (no mutations)')
+  expect(screen.getByRole('status')).toHaveTextContent('Read only')
   for (const checkbox of screen.getAllByRole('checkbox')) expect(checkbox).not.toBeChecked()
   await user.selectOptions(preset, 'read-write')
   for (const checkbox of screen.getAllByRole('checkbox')) expect(checkbox).toBeChecked()

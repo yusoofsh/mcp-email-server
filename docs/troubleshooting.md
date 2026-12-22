@@ -1,8 +1,9 @@
-# Troubleshooting
+---
+title: "Troubleshoot Email MCP Setup, IMAP, SMTP, and Permissions"
+description: "Diagnose missing accounts, TLS and authentication errors, blocked sends, IMAP search results, local UI access, and Keychain or storage issues."
+---
 
-> **Version scope:** Managed mode and the embedded React UI on this page are
-> Local Email App V2 behavior. See [Version availability](getting-started.md#version-availability)
-> before using these commands with a PyPI installation.
+# Troubleshooting
 
 Start by running the relevant command with a visible terminal so server logs and
 keyring prompts are not hidden by the MCP client.
@@ -184,9 +185,9 @@ sidecar itself is unparseable, repair or restore that sidecar manually; `reset`
 cannot safely infer its mode and therefore does not unlink the independent legacy
 source.
 
-Managed catalogs at v3, v4, v5, v6, or v7 migrate transactionally to v8 on
+Managed catalogs at v3, v4, v5, v6, v7, or v8 migrate transactionally to v9 on
 first access, preserving account, policy, binding, and secret rows and revisions.
-Local PGP/MIME decryption starts disabled. Sources before v7 also receive the
+Sender overrides start empty. For sources before v8, local PGP/MIME decryption starts disabled. Sources before v7 also receive the
 nullable To-only cache field. Sources before v6 receive disabled protocol access.
 Sources before v5 receive full global mutation grants and inheriting account
 overrides; v3 also receives empty tag mappings and a disabled attachment-content
@@ -197,7 +198,7 @@ or MCP process migrates it. Upgrade all catalog users together and restart every
 MCP client. If rolling back the package, restore the consistent pre-migration
 catalog backup too; do not edit the schema version manually, delete the catalog,
 or re-enter all accounts as a routine upgrade fix. Follow the
-[managed upgrade and rollback steps](configuration.md#upgrading-a-managed-catalog-to-v8).
+[managed upgrade and rollback steps](configuration.md#upgrading-a-managed-catalog-to-v9).
 
 Other older development schemas are still rejected. For those versions, select
 legacy mode, preserve the old file for rollback, and initialize a fresh
@@ -226,6 +227,11 @@ Web UI route or Test connection action. Connectivity checks report only bounded
 categories: `timeout`, `endpoint_unavailable`, `credential_unavailable`,
 `authentication_or_provider_rejected`, or `tls_or_connection_failed`. Follow the
 safe remediation message; raw provider exceptions are intentionally hidden.
+
+If a custom company address suggests the wrong server, choose its provider in
+**Add account** or enter the administrator's host in **Incoming server**. Check
+**Setup guide** for regional servers, app passwords, and provider-specific
+logins such as the [Proton Bridge username](providers.md#proton-mail-bridge).
 
 `CLEANUP_REQUIRED` means a replacement or detachment committed but an old value
 could not be deleted. Restore access to the selected managed secret store and
@@ -286,11 +292,20 @@ subject, body, text, flag, or attachment filter. Increasing `page_size` cannot
 bypass the limit; `page_size` is restricted to 1 through 100. Some providers,
 including iCloud, omit the untagged empty `SEARCH` response and return only a
 successful tagged completion line; this known response shape is treated as zero
-matches. An `invalid UID search results` or incomplete provider-metadata error
-means the server returned another malformed UID set or did not return exact
-sender/INTERNALDATE evidence for every requested UID. The request is rejected
-rather than expanding a UID range or returning an incorrect page; retry after
-the mailbox is stable or report the provider issue.
+matches. iCloud can also return stale UIDs from its search index, and any IMAP
+server can lose a search match to a concurrent expunge. A successful sender or
+`INTERNALDATE` FETCH can omit those UIDs. The tool logs the number omitted and
+drops them before calculating the total and page. If snapshot refresh finds
+more `UID SEARCH ALL` results than `STATUS MESSAGES`, it reads the mailstore's
+UID list in bounded sequence-number FETCH batches.
+
+An `invalid UID search results` or provider-metadata error means that the
+server returned malformed search or FETCH data, omitted a required field from
+a returned row, provided an unrequested or duplicate UID in the sender or
+`INTERNALDATE` fetch, or returned no rows from an `ALL` query's sender fetch or
+its unfiltered `INTERNALDATE` fetch despite a positive `SELECT EXISTS` count.
+An incomplete final page also fails. Retry after the mailbox is stable or report
+the provider issue.
 
 Some IMAP servers, including NetEase (`imap.163.com`, `imap.126.com`, and
 `imap.yeah.net`), accept `UID SEARCH` and then return no matches, including for
@@ -359,6 +374,16 @@ stalled logout does not delay the result. A refresh that fails before any row is
 `Metadata projection refresh failed` with the exception class and value-free
 traceback locations, without exception text, source lines, or frame locals.
 
+## The UI language resets after relaunch
+
+A manual language choice follows the browser profile and UI origin, including
+its port. With the default `--port 0`, a new launch can receive a different port.
+Reuse a free fixed port with `mcp-email-server ui --port PORT` and open the fresh
+launch link in the same browser profile. Private browsing, clearing site data,
+or disabling browser storage can also reset the choice. **Auto (Browser)**
+always follows your browser's preferred supported language and falls back to
+English.
+
 ## The UI cannot load or authenticate
 
 On Windows, the UI claims its listening port exclusively. When using an explicit
@@ -381,23 +406,22 @@ and launch the command again rather than editing the process route or cookie.
 The server accepts only exact `127.0.0.1:<actual-port>` requests. A proxy,
 browser extension, security product, or custom hosts rewrite that changes Host,
 Origin, Fetch Metadata, JSON content type, cookie, or CSRF headers is rejected.
-After authentication, ordinary account work is under **Email accounts**;
-importing earlier settings, sending/attachment safety, and troubleshooting are
-folded under **Settings & help**. Account creation starts with an email address
-and password. The suggested server settings remain editable under the account
-form's connection disclosures, together with login name, port, security,
-certificate, sending, and Sent-folder details. There is no redundant connection
-preview; advanced settings and optional outgoing mail stay folded until needed.
-Provider connectivity testing is CLI-only. Empty-workspace and settled-ready
-banners with no next action are hidden; actionable import, selection, restart,
-or conflict states remain visible. There is no catalog activation step, and a
-saved account is not a provider-connectivity certification.
+Open **Accounts** to add or edit an address. Compare **Incoming server** and
+**Outgoing mail (SMTP)** with [Email Providers](providers.md). A saved account
+still needs a provider login check; use `mcp-email-server account test ACCOUNT
+incoming` in your terminal.
+
+For a configuration conflict, select **Reload settings**, review the current
+values, and submit a new change. When account storage is unavailable, **Setup
+details** appears beside the recovery message. Otherwise, open **Settings →
+Diagnostics & setup** for that information and local checks.
+
 There is no supported remote, wildcard, CORS, or shared-link mode. Managed catalog/bootstrap operations, attachment writes, and oversized spill
 require the documented POSIX profile or a local fixed NTFS Windows path. An
 unsupported-platform/filesystem error is a fail-closed boundary, not a
 permissions setting that can be bypassed.
 
-If **Import existing settings** reports that the managed catalog parent must be
+If **Import legacy settings** reports that the managed catalog parent must be
 owner-only, an existing legacy configuration directory grants group or world
 access. Stop every server process, verify that the directory is owned by the
 current user and is dedicated to this application, then restrict that directory
@@ -426,7 +450,7 @@ private DACL intact. On macOS, restore system-keyring access. Return to **Email
 accounts**, open **Password** for the affected account,
 and submit a new value.
 `CLEANUP_REQUIRED` means the active result is known but an old superseded value
-remains. **Email accounts** shows a bounded password-data cleanup action whenever
+remains. **Accounts** shows a bounded password-data cleanup action whenever
 doctor reports such leftovers, including after the last active account was
 removed; you can also use the CLI. Revision conflicts are not
 retried automatically: inspect
@@ -812,3 +836,10 @@ Include:
 - Minimal steps to reproduce the problem.
 
 Report issues at <https://github.com/Wh1isper/mcp-email-server/issues>.
+
+### Sender address refused
+
+If a compose tool rejects `from_address`, pass the bare email address without a display name.
+Check the selected account in `list_available_accounts`, or omit the override to use its primary
+address. If the local policy permits the address but SMTP rejects it, verify the provider’s
+send-as settings for the authenticated SMTP account.

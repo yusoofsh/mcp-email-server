@@ -6,8 +6,8 @@ import socket
 import sys
 from unittest.mock import MagicMock
 
-import click
 import pytest
+from typer.core import TyperGroup, TyperOption
 from typer.main import get_command
 from typer.testing import CliRunner
 
@@ -32,12 +32,12 @@ def test_ui_cli_exposes_only_no_open_and_port(monkeypatch) -> None:
 
     result = runner.invoke(app, ["ui", "--no-open", "--port", "0"])
     command = get_command(app)
-    assert isinstance(command, click.Group)
+    assert isinstance(command, TyperGroup)
     ui_command = command.commands["ui"]
     options = {
         option
         for parameter in ui_command.params
-        if isinstance(parameter, click.Option)
+        if isinstance(parameter, TyperOption)
         for option in (*parameter.opts, *parameter.secondary_opts)
     }
 

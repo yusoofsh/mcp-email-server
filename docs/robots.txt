@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://mcp-email-server.wh1isper.top/sitemap.xml
+Sitemap: https://mcp-email-server.wh1isper.top/zh/sitemap.xml

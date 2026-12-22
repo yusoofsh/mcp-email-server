@@ -1,3 +1,8 @@
+---
+title: "Deploy the private Email MCP with OAuth"
+description: "Run the Email MCP as one container behind HTTPS with an operator login and OAuth clients."
+---
+
 # Deploy the private Email MCP
 
 Repository: https://github.com/yusoofsh/mcp-email-server

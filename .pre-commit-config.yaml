@@ -6,11 +6,20 @@ repos:
       - id: check-merge-conflict
       - id: check-toml
       - id: check-yaml
+        exclude: ^mkdocs\.yml$
+      # MkDocs uses a Python function tag for the Mermaid fence formatter.
+      - id: check-yaml
+        name: check MkDocs YAML syntax
+        files: ^mkdocs\.yml$
+        args: [--unsafe]
+      # The embedded-asset manifest pins the exact bytes Vite emits.
       - id: end-of-file-fixer
+        exclude: ^mcp_email_server/web_ui/static/assets/
       - id: trailing-whitespace
+        exclude: ^mcp_email_server/web_ui/static/assets/
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: "v0.17.3"
+    rev: "v0.17.8"
     hooks:
       - id: ruff
         args: [--exit-non-zero-on-fix]
@@ -22,5 +31,6 @@ repos:
         name: prettier
         entry: prettier --write --ignore-unknown
         language: node
-        additional_dependencies: [prettier@3.8.3]
+        language_version: "24.24.0"
+        additional_dependencies: [prettier@3.10.3]
         types_or: [json, yaml, markdown]

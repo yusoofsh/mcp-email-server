@@ -1,3 +1,8 @@
+---
+title: "Remote OAuth design and security review"
+description: "Trust boundaries, token handling, and storage choices of the remote Email MCP wrapper."
+---
+
 # Remote OAuth design and review
 
 ## Boundary

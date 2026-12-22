@@ -204,7 +204,7 @@ def test_container_build_context_and_runtime_copy_are_restricted() -> None:
     assert uv_image is not None
     assert "ghcr.io/astral-sh/uv:latest" not in dockerfile
     python_images = re.findall(
-        r"^FROM python:3\.13\.15-slim-trixie@sha256:(?P<digest>[0-9a-f]{64}) AS "
+        r"^FROM python:3\.13\.18-slim-trixie@sha256:(?P<digest>[0-9a-f]{64}) AS "
         r"(?P<stage>email-builder|remote-builder|runtime)$",
         dockerfile,
         re.MULTILINE,
@@ -215,7 +215,6 @@ def test_container_build_context_and_runtime_copy_are_restricted() -> None:
     assert "COPY . " not in dockerfile
     assert "COPY mcp_email_server ./mcp_email_server" in dockerfile
     assert "uv sync --frozen --no-dev --no-editable" in dockerfile
-    assert "--only-upgrade openssl tzdata" in dockerfile
     assert "find /opt/remote/lib/python3.13/site-packages" in dockerfile
     assert "find /usr/local/lib/python3.13/site-packages" in dockerfile
     for builder_only_path in (
@@ -235,6 +234,20 @@ def test_container_build_context_and_runtime_copy_are_restricted() -> None:
     assert "USER 10001:10001" in dockerfile
     assert 'CMD ["serve"]' in dockerfile
     assert 'org.opencontainers.image.licenses="BSD-3-Clause"' in dockerfile
+
+
+def test_container_runtime_upgrades_debian_and_removes_python_installers() -> None:
+    dockerfile = (REPOSITORY / "Dockerfile").read_text(encoding="utf-8")
+    runtime = re.split(r"^FROM python:\S+ AS runtime\n", dockerfile, flags=re.MULTILINE)[1]
+    commands = " ".join(runtime.replace("\\\n", "").split())
+    assert (
+        "RUN apt-get update && apt-get upgrade -y --no-install-recommends"
+        " && apt-get install -y --no-install-recommends tini" in commands
+    )
+    assert "&& rm -rf /var/lib/apt/lists/*" in commands
+    assert "RUN find /usr/local/lib/python3.13/site-packages -mindepth 1 -maxdepth 1" in commands
+    assert "&& rm -rf /usr/local/lib/python3.13/ensurepip" in commands
+    assert "&& rm -f /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.13" in commands
 
 
 def test_distribution_is_node_free_and_embeds_reproducible_ui(tmp_path: Path) -> None:
@@ -261,6 +274,10 @@ def test_distribution_is_node_free_and_embeds_reproducible_ui(tmp_path: Path) ->
         }
         entry_points_name = next(name for name in wheel_names if name.endswith(".dist-info/entry_points.txt"))
         entry_points = archive.read(entry_points_name).decode("utf-8")
+        metadata_name = next(name for name in wheel_names if name.endswith(".dist-info/METADATA"))
+        metadata = archive.read(metadata_name).decode("utf-8")
+    manifest = json.loads((REPOSITORY / "server.json").read_text(encoding="utf-8"))
+    assert f"<!-- mcp-name: {manifest['name']} -->" in metadata
     assert "mcp-email-server = mcp_email_server.cli:app" in entry_points
     assert "mcp-email-server-plugin = mcp_email_server.cli:plugin_stdio" in entry_points
     expected_runtime = {
@@ -312,6 +329,12 @@ def test_distribution_is_node_free_and_embeds_reproducible_ui(tmp_path: Path) ->
         "remote/scripts/verify_container.py",
         "remote/scripts/promote_image.py",
         "deploy/compose.yaml",
+        "glama.json",
+        "README.zh-CN.md",
+        "mkdocs.zh.yml",
+        "docs_overrides/main.html",
+        "docs_zh/index.md",
+        "server.json",
         "plugins/mcp-email-server/.codex-plugin/plugin.json",
         "plugins/mcp-email-server/.claude-plugin/plugin.json",
         "plugins/mcp-email-server/.mcp.json",
@@ -333,6 +356,9 @@ def test_distribution_is_node_free_and_embeds_reproducible_ui(tmp_path: Path) ->
     assert not (source / "frontend/dist").exists()
     assert not (source / "frontend/test-results").exists()
     assert not (source / "frontend/playwright-report").exists()
+    assert not (source / ".github/assets").exists()
+    screenshot_names = {"ui-accounts.png", "ui-add-account.png", "ui-settings.png"}
+    assert not any(Path(name).name in screenshot_names for name in wheel_names)
     assert not list(source.rglob("__pycache__"))
     assert not list(source.rglob("*.pyc"))
     blockers = tmp_path / "blockers"

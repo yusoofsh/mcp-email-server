@@ -366,7 +366,7 @@ def test_plugin_stdio_startup_failure_is_bounded_without_traceback(tmp_path: Pat
     assert completed.stdout == b""
     assert b"Error:" in completed.stderr
     assert b"Traceback" not in completed.stderr
-    assert b"click.exceptions.Exit" not in completed.stderr
+    assert b"exceptions.Exit" not in completed.stderr
     assert os.fsencode(tmp_path) not in completed.stderr
 
 
