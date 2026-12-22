@@ -22,7 +22,6 @@ export function ValidatedForm(props: Omit<ComponentProps<'form'>, 'ref' | 'onInv
     if (!validation) return
     const field = formRef.current?.elements.namedItem(validation.fieldId)
     if (!(field instanceof HTMLInputElement) || !field.willValidate || field.validity.valid) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- Sync native validity after the input commits.
       setValidation(null)
     } else {
       const key = validationKey(field)

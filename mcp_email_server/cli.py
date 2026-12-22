@@ -4,13 +4,15 @@ import importlib.metadata
 import json
 import os
 import sys
+from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated, Any, Never
 
-import click
 import typer
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import SecretStr
+from typer.core import TyperCommand
 
 from mcp_email_server.app import mcp
 from mcp_email_server.application.limits import APPLICATION_LIMITS, validate_controlled_string
@@ -32,9 +34,28 @@ from mcp_email_server.imap_keywords import ImapKeywordTag
 from mcp_email_server.runtime import get_application_runtime
 from mcp_email_server.stdio import run_bounded_stdio
 
-app = typer.Typer()
-config_app = typer.Typer(help="Manage bootstrap mode and the managed catalog.")
-account_app = typer.Typer(help="Manage accounts in the configured managed catalog.")
+# Typer vendors click since 0.26 and exports no accessor for the active context.
+_active_context: ContextVar[Any] = ContextVar("mcp_email_server_cli_context", default=None)
+
+
+class _ContextCommand(TyperCommand):
+    def invoke(self, ctx: Any) -> Any:
+        token = _active_context.set(ctx)
+        try:
+            return super().invoke(ctx)
+        finally:
+            _active_context.reset(token)
+
+
+class _ContextTyper(typer.Typer):
+    def command(self, *args: Any, **kwargs: Any) -> Callable[[Any], Any]:
+        kwargs.setdefault("cls", _ContextCommand)
+        return super().command(*args, **kwargs)
+
+
+app = _ContextTyper()
+config_app = _ContextTyper(help="Manage bootstrap mode and the managed catalog.")
+account_app = _ContextTyper(help="Manage accounts in the configured managed catalog.")
 app.add_typer(config_app, name="config")
 app.add_typer(account_app, name="account")
 
@@ -189,13 +210,13 @@ def _configure_http_transport(host: str, port: int) -> None:
 
 
 def _json_requested() -> bool:
-    context = click.get_current_context(silent=True)
+    context = _active_context.get()
     return bool(context is not None and context.params.get("json_output", False))
 
 
 def _command_id() -> str:
     names: list[str] = []
-    context = click.get_current_context(silent=True)
+    context = _active_context.get()
     while context is not None and context.parent is not None:
         if context.info_name:
             names.append(context.info_name)
@@ -1368,7 +1389,7 @@ def plugin_stdio() -> None:
     """Run plugin stdio without exposing the management command tree."""
     try:
         stdio()
-    except click.exceptions.Exit as exc:
+    except typer.Exit as exc:
         raise SystemExit(exc.exit_code) from None
 
 

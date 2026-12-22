@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from click import Command, Group, Option
+from typer.core import TyperCommand, TyperGroup, TyperOption
 from typer.main import get_command
 from typer.testing import CliRunner
 
@@ -377,16 +377,18 @@ def test_select_managed_validates_binding_metadata_without_resolving_secret(monk
 
 def test_account_add_has_no_secret_argv_option() -> None:
     root = get_command(app)
-    assert isinstance(root, Group)
+    assert isinstance(root, TyperGroup)
     account = root.commands["account"]
-    assert isinstance(account, Group)
+    assert isinstance(account, TyperGroup)
     add = account.commands["add"]
     config = root.commands["config"]
-    assert isinstance(add, Command)
+    assert isinstance(add, TyperCommand)
     assert "repair-secret" not in account.commands
-    assert isinstance(config, Group)
+    assert isinstance(config, TyperGroup)
     assert {"policy", "update-policy", "index-health"} <= set(config.commands)
-    option_names = {option for parameter in add.params if isinstance(parameter, Option) for option in parameter.opts}
+    option_names = {
+        option for parameter in add.params if isinstance(parameter, TyperOption) for option in parameter.opts
+    }
     rejected = CliRunner().invoke(app, [*_base_account_args()[:-1], "--password", "secret"])
 
     assert "--password-stdin" in option_names
@@ -1151,7 +1153,7 @@ def test_migrate_credentials_json_reports_cleanup_without_secret_locators(monkey
 
 def test_all_finite_management_commands_advertise_json_mode() -> None:
     root = get_command(app)
-    assert isinstance(root, Group)
+    assert isinstance(root, TyperGroup)
     command_groups = {
         "config": {
             "init",
@@ -1179,19 +1181,24 @@ def test_all_finite_management_commands_advertise_json_mode() -> None:
     }
     for group_name, command_names in command_groups.items():
         group = root.commands[group_name]
-        assert isinstance(group, Group)
+        assert isinstance(group, TyperGroup)
         for command_name in command_names:
             command = group.commands[command_name]
-            assert isinstance(command, Command)
+            assert isinstance(command, TyperCommand)
             options = {
-                option for parameter in command.params if isinstance(parameter, Option) for option in parameter.opts
+                option
+                for parameter in command.params
+                if isinstance(parameter, TyperOption)
+                for option in parameter.opts
             }
             assert "--json" in options, f"{group_name} {command_name}"
 
     for command_name in ("reset", "migrate-credentials"):
         command = root.commands[command_name]
-        assert isinstance(command, Command)
-        options = {option for parameter in command.params if isinstance(parameter, Option) for option in parameter.opts}
+        assert isinstance(command, TyperCommand)
+        options = {
+            option for parameter in command.params if isinstance(parameter, TyperOption) for option in parameter.opts
+        }
         assert "--json" in options
 
 

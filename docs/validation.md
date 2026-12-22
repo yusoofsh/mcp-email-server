@@ -248,7 +248,7 @@ boundary.
 
 The Compose definition:
 
-- pins GreenMail 2.1.11 by both tag and image digest;
+- pins GreenMail 2.1.18 by both tag and image digest;
 - exposes only SMTP and IMAP on dynamically assigned loopback ports;
 - gives each invocation a unique Compose project so concurrent cleanup cannot affect another run;
 - uses only `example.test` addresses and fixed synthetic passwords;

@@ -204,7 +204,7 @@ def test_container_build_context_and_runtime_copy_are_restricted() -> None:
     assert uv_image is not None
     assert "ghcr.io/astral-sh/uv:latest" not in dockerfile
     python_images = re.findall(
-        r"^FROM python:3\.13\.15-slim-trixie@sha256:(?P<digest>[0-9a-f]{64}) AS "
+        r"^FROM python:3\.13\.18-slim-trixie@sha256:(?P<digest>[0-9a-f]{64}) AS "
         r"(?P<stage>email-builder|remote-builder|runtime)$",
         dockerfile,
         re.MULTILINE,

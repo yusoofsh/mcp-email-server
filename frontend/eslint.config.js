@@ -29,6 +29,17 @@ export default tseslint.config(
     },
   },
   {
+    // These panels load or reset state on mount; newer plugin releases flag that pattern.
+    files: ['AccountsPanel', 'CredentialsPanel', 'ImportPanel', 'PolicyPanel', 'StatusPanel']
+      .map((name) => `src/components/${name}.tsx`),
+    rules: { 'react-hooks/set-state-in-effect': 'off' },
+  },
+  {
+    // StatusPanel passes its load callback to a render prop, which does not call it during render.
+    files: ['src/components/StatusPanel.tsx'],
+    rules: { 'react-hooks/refs': 'off' },
+  },
+  {
     files: ['**/*.test.ts', '**/*.test.tsx', 'src/test/**/*.ts'],
     rules: {
       '@typescript-eslint/unbound-method': 'off',
