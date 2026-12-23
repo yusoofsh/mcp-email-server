@@ -64,13 +64,16 @@ the login form:
 MCP_AUTH_EDGE_IDENTITY=cloudflare-access
 MCP_AUTH_EDGE_TEAM_DOMAIN=example.cloudflareaccess.com
 MCP_AUTH_EDGE_AUDIENCE=<Access application AUD>
+MCP_AUTH_EDGE_SUBJECTS=you@example.com
 ```
 
-A `/login` request carrying a valid `Cf-Access-Jwt-Assertion` is approved immediately,
-with the `email` claim (or `sub`, or `common_name` for a service token) as the operator
-identity. The signature is verified against `https://<team-domain>/cdn-cgi/access/certs`,
+A `/login` request carrying a valid `Cf-Access-Jwt-Assertion` replaces the password
+field, but the operator still approves the connection on the consent page. The `email`
+claim (or `sub`, or `common_name` for a service token) must be listed in
+`MCP_AUTH_EDGE_SUBJECTS`; an assertion for any other identity falls back to the password
+form. The signature is verified against `https://<team-domain>/cdn-cgi/access/certs`,
 and `iss`, `aud`, `exp` and `nbf` are checked; keys are cached and refetched on rotation.
-Without a valid assertion the password form and its explicit consent are unchanged.
+Edge identity stays disabled unless `MCP_AUTH_EDGE_SUBJECTS` names at least one operator.
 
 Enable this only when the proxy is the sole route to the server. Keep `/authorize` and
 `/login` behind the proxy and leave the machine endpoints (`/mcp`, `/register`, `/token`,

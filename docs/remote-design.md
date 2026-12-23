@@ -46,7 +46,11 @@ at the HTTP boundary, and public-client revocation replaces the SDK handler that
 - Explicit consent naming the client, exact callback and capabilities. HTML escapes client input.
 - Secure, HttpOnly, SameSite=Strict `__Host-` cookie plus a separate hidden CSRF token.
 - Argon2id password verification in a bounded worker pool; generic failed-login messages.
-- Rate limits backed by SQLite; request/query size and body-read time limits.
+- Rate limits backed by SQLite; request/query size and body-read time limits. Rate limits
+  stay per-socket-peer unless `MCP_AUTH_TRUSTED_PROXY_IPS` and `MCP_AUTH_CLIENT_IP_HEADER`
+  name a proxy header to trust.
+- Edge identity replaces the password only for an identity listed in `MCP_AUTH_EDGE_SUBJECTS`,
+  and never the operator's explicit consent.
 - SHA-256 indexes for random 256-bit opaque credentials; raw tokens/passwords are not persisted.
 - Atomic authorization-code consumption and refresh-token rotation; detected refresh replay revokes the grant family.
 - Expiry, resource, issuer, subject and revocation checks on every bearer request.
@@ -59,7 +63,9 @@ at the HTTP boundary, and public-client revocation replaces the SDK handler that
 Use one replica and one worker, a private local SQLite volume, HTTPS termination and
 an operator-controlled host. The service does not trust forwarded client-IP headers:
 behind a proxy, per-IP limits apply collectively to that proxy. Additional edge limits
-may improve abuse resistance. Public registration is limited to 10 attempts per minute
+may improve abuse resistance. `MCP_AUTH_TRUSTED_PROXY_IPS` with `MCP_AUTH_CLIENT_IP_HEADER`
+restores per-client buckets by trusting one header, and only from those proxy addresses.
+Public registration is limited to 10 attempts per minute
 globally and bounded at 128 active clients; repeated registrations can exhaust this cap.
 Reset registration state explicitly when needed. An open DCR endpoint lets any client
 register metadata, but no client receives mailbox access unless the operator signs in

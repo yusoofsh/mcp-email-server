@@ -99,9 +99,12 @@ class Settings:
     port: int = 9557
     access_ttl: int = 900
     refresh_ttl: int = 2592000
-    # When set, a valid Cloudflare Access assertion is trusted as the consent
-    # identity, so the browser login form is skipped.
+    # When set, a valid Cloudflare Access assertion replaces the browser password
+    # form for an allowlisted operator identity; explicit consent is still required.
     edge_identity: EdgeIdentityVerifier | None = None
+    # Optional: rate-limit by the client address a trusted upstream proxy reports.
+    trusted_proxy_ips: tuple[str, ...] = ()
+    client_ip_header: str | None = None
 
     def __post_init__(self) -> None:
         check_https_url(self.public_url)
@@ -135,6 +138,16 @@ class Settings:
             raise ValueError("Password hash must use Argon2id v19 with bounded, strong parameters")
         if not 60 <= self.access_ttl <= 3600 or not 3600 <= self.refresh_ttl <= 2592000:
             raise ValueError("Invalid token lifetime")
+        for entry in self.trusted_proxy_ips:
+            try:
+                ip_address(entry)
+            except ValueError:
+                raise ValueError("MCP_AUTH_TRUSTED_PROXY_IPS entries must be IP addresses") from None
+        if self.client_ip_header is not None:
+            if not re.fullmatch(r"[a-z0-9-]{1,64}", self.client_ip_header):
+                raise ValueError("MCP_AUTH_CLIENT_IP_HEADER must be a lowercase header name")
+            if not self.trusted_proxy_ips:
+                raise ValueError("MCP_AUTH_CLIENT_IP_HEADER requires MCP_AUTH_TRUSTED_PROXY_IPS")
 
     @property
     def resource(self) -> str:
@@ -162,5 +175,10 @@ class Settings:
                 os.environ.get("MCP_AUTH_EDGE_IDENTITY", ""),
                 os.environ.get("MCP_AUTH_EDGE_TEAM_DOMAIN", ""),
                 os.environ.get("MCP_AUTH_EDGE_AUDIENCE", ""),
+                os.environ.get("MCP_AUTH_EDGE_SUBJECTS", ""),
             ),
+            trusted_proxy_ips=tuple(
+                x.strip() for x in os.environ.get("MCP_AUTH_TRUSTED_PROXY_IPS", "").split(",") if x.strip()
+            ),
+            client_ip_header=os.environ.get("MCP_AUTH_CLIENT_IP_HEADER", "").strip().lower() or None,
         )

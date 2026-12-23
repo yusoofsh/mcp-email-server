@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from hmac import compare_digest
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -52,6 +53,7 @@ class EdgeIdentityConfig:
     provider: str
     team_domain: str
     audience: tuple[str, ...]
+    subjects: tuple[str, ...]
 
     def __post_init__(self) -> None:
         if self.provider != SUPPORTED_PROVIDER:
@@ -60,6 +62,8 @@ class EdgeIdentityConfig:
             raise ValueError("Edge identity team domain must be a bare hostname")
         if not self.audience or any(not value for value in self.audience):
             raise ValueError("Edge identity audience is required")
+        if not self.subjects or any(not value.strip() for value in self.subjects):
+            raise ValueError("Edge identity subject allowlist is required")
 
 
 class EdgeIdentityVerifier:
@@ -76,18 +80,21 @@ class EdgeIdentityVerifier:
         self._last_attempt = 0.0
 
     @classmethod
-    def from_env(cls, provider, team_domain, audience, fetch=None):
+    def from_env(cls, provider, team_domain, audience, subjects, fetch=None):
         """Build a verifier, or None when no provider is configured."""
         provider = (provider or "").strip()
         team_domain = (team_domain or "").strip().lower().removeprefix("https://").strip("/")
         values = tuple(value.strip() for value in (audience or "").split(",") if value.strip())
-        if not provider and not team_domain and not values:
+        allowed = tuple(value.strip() for value in (subjects or "").split(",") if value.strip())
+        if not provider and not team_domain and not values and not allowed:
             return None
         if not provider:
             raise ValueError("MCP_AUTH_EDGE_IDENTITY is required when edge identity values are set")
         if not values:
             raise ValueError("MCP_AUTH_EDGE_AUDIENCE is required for edge identity")
-        return cls(EdgeIdentityConfig(provider, team_domain, values), fetch=fetch)
+        if not allowed:
+            raise ValueError("MCP_AUTH_EDGE_SUBJECTS is required to enable edge identity")
+        return cls(EdgeIdentityConfig(provider, team_domain, values, allowed), fetch=fetch)
 
     def subject(self, headers, now=None):
         """Return the vouched identity, or None when the request carries no valid assertion."""
@@ -141,7 +148,15 @@ class EdgeIdentityVerifier:
         for name in ("email", "sub", "common_name"):
             value = claims.get(name)
             if isinstance(value, str) and value.strip():
-                return value.strip()
+                identity = value.strip()
+                # A valid signature only proves the proxy issued the assertion. The
+                # identity must also be one the operator named, or a broader Access
+                # policy would hand the mailbox to any admitted user.
+                if any(
+                    compare_digest(identity.encode(), allowed.encode()) for allowed in self._config.subjects
+                ):
+                    return identity
+                return None
         return None
 
     def _key(self, kid, now):

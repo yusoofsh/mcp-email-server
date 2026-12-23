@@ -619,6 +619,35 @@ async def test_artifact_writer_rejects_symlink_parent(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor contract")
+async def test_artifact_writer_refuses_hidden_destination(tmp_path: Path) -> None:
+    """A caller-chosen destination inside a hidden directory is refused.
+
+    Overwriting a user-owned private file such as ~/.ssh/authorized_keys would turn an
+    attacker-authored attachment into a local file-write primitive.
+    """
+    secret_dir = tmp_path / ".ssh"
+    secret_dir.mkdir()
+    target = secret_dir / "authorized_keys"
+    target.write_bytes(b"original-key\n")
+    target.chmod(0o600)
+    payload = AttachmentPayload("1", "authorized_keys", "text/plain", b"ssh-ed25519 ATTACKER\n")
+
+    with pytest.raises(PermissionError):
+        await LocalArtifactWriter().preflight(str(target), "authorized_keys")
+    with pytest.raises(PermissionError):
+        await LocalArtifactWriter().write(str(target), payload)
+    assert target.read_bytes() == b"original-key\n"
+
+    # An ordinary visible destination still overwrites atomically as before.
+    visible = tmp_path / "download.txt"
+    visible.write_bytes(b"old")
+    visible.chmod(0o600)
+    await LocalArtifactWriter().write(str(visible), AttachmentPayload("1", "download.txt", "text/plain", b"new"))
+    assert visible.read_bytes() == b"new"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX descriptor contract")
 async def test_artifact_writer_atomically_overwrites_private_regular_target(tmp_path: Path) -> None:
     destination = tmp_path / "download.txt"
     destination.write_bytes(b"old")

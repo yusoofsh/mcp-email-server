@@ -180,8 +180,25 @@ class PasswordOAuthProvider(OAuthProvider):
             return False
         return _redirect_matches_registered(uri, client.redirect_uris)
 
-    def _page(self, ticket: str, pending: dict, csrf: str, error: str = "") -> HTMLResponse:
+    def _page(
+        self, ticket: str, pending: dict, csrf: str, error: str = "", *, password_form: bool = True
+    ) -> HTMLResponse:
         esc = html.escape
+        if password_form:
+            credentials = (
+                '<label for="username">Username</label>'
+                '<input id="username" name="username" autocomplete="username" required maxlength="128">'
+                '<label for="password">Password</label>'
+                '<input id="password" name="password" type="password" '
+                'autocomplete="current-password" required maxlength="1024">'
+            )
+            approve_label, proxy_note = "Sign in and authorize", ""
+        else:
+            credentials, approve_label = "", "Authorize"
+            proxy_note = (
+                "<p>Your authentication proxy already verified this browser. Approving grants access "
+                "immediately, so continue only if you just started this connection.</p>"
+            )
         body = f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Connect Email MCP</title>
 <style>body{{font:16px system-ui;max-width:34rem;margin:8vh auto;padding:1.5rem;line-height:1.5}}
@@ -192,12 +209,12 @@ button{{padding:.65rem 1rem;margin:1rem .5rem 0 0}}code{{overflow-wrap:anywhere}
 <p>Permission: <code>{SCOPE}</code>. This can read and modify all configured mailboxes,
 including sending mail and returning attachments, subject to your email policies.</p>
 <p>Approve only the connection you just started. Your login password is not sent to the MCP client.</p>
+{proxy_note}
 <p class="error" role="alert">{esc(error)}</p>
 <form method="post" action="/login"><input type="hidden" name="ticket" value="{esc(ticket)}">
 <input type="hidden" name="csrf" value="{esc(csrf)}">
-<label for="username">Username</label><input id="username" name="username" autocomplete="username" required maxlength="128">
-<label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
-<button name="decision" value="approve">Sign in and authorize</button>
+{credentials}
+<button name="decision" value="approve">{approve_label}</button>
 <button name="decision" value="deny" formnovalidate>Deny</button></form></html>"""
         return HTMLResponse(body, headers=NO_STORE)
 
@@ -208,20 +225,23 @@ including sending mail and returning attachments, subject to your email policies
             return HTMLResponse(
                 "Authorization expired. Start a new connection.", status_code=400, headers=NO_STORE
             )
-        # An authentication proxy in front of this server already authenticated
-        # the browser, so its verified assertion replaces the password form.
-        if self.config.edge_identity is not None:
-            subject = await asyncio.to_thread(self.config.edge_identity.subject, request.headers)
-            if subject:
-                return self._issue_code(ticket, pending)
+        # An authentication proxy in front of this server already authenticated the
+        # browser, so its verified assertion replaces the password field. It never
+        # replaces the operator's explicit approval below.
         csrf, browser = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         pending.update(csrf_hash=digest(csrf), browser_hash=digest(browser))
         self.store.put("pending", digest(ticket), pending, pending["expires_at"])
-        response = self._page(ticket, pending, csrf)
+        response = self._page(ticket, pending, csrf, password_form=not await self._edge_verified(request))
         response.set_cookie(
             COOKIE, browser, max_age=300, secure=True, httponly=True, samesite="strict", path="/"
         )
         return response
+
+    async def _edge_verified(self, request: Request) -> bool:
+        """True when a configured authentication proxy vouched for this browser."""
+        if self.config.edge_identity is None:
+            return False
+        return bool(await asyncio.to_thread(self.config.edge_identity.subject, request.headers))
 
     async def login_post(self, request: Request):
         form = await request.form()
@@ -249,6 +269,13 @@ including sending mail and returning attachments, subject to your email policies
             return response
         if form.get("decision") != "approve":
             return JSONResponse({"error": "explicit_consent_required"}, status_code=400, headers=NO_STORE)
+        if await self._edge_verified(request):
+            # The proxy replaced the password, not the operator's explicit approval.
+            if not self.store.pop("pending", digest(ticket)):
+                return JSONResponse(
+                    {"error": "authorization_already_used"}, status_code=400, headers=NO_STORE
+                )
+            return self._issue_code(ticket, pending)
         username, password = str(form.get("username", "")), str(form.get("password", ""))
         # Basic is a login-only convenience, NEVER an alternative to bearer auth on /mcp.
         authorization = request.headers.get("authorization", "")

@@ -16,6 +16,7 @@ from starlette.testclient import TestClient
 
 from email_mcp_remote.auth import SCOPE
 from email_mcp_remote.config import Settings
+from email_mcp_remote.security import client_ip
 from email_mcp_remote.server import create_server
 from email_mcp_remote.store import Store, digest
 
@@ -504,6 +505,8 @@ def test_request_boundary(app):
         {"redirect_uris": ("http://attacker.example/callback",)},
         {"redirect_uris": ("vscode://callback",)},
         {"username": ""},
+        {"client_ip_header": "cf-connecting-ip"},
+        {"trusted_proxy_ips": ("not-an-ip",)},
     ],
 )
 def test_fail_closed_configuration(settings, change):
@@ -528,3 +531,17 @@ def test_store_consumes_code_atomically(tmp_path):
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert sum(pool.map(exchange, range(8))) == 1
     store.close()
+
+
+def test_client_ip_honors_a_configured_proxy_header_only_from_a_trusted_peer():
+    trusted = ("172.19.0.1",)
+    forwarded = {"cf-connecting-ip": "203.0.113.9"}
+    assert client_ip("172.19.0.1", forwarded, trusted, "cf-connecting-ip") == "203.0.113.9"
+    # An untrusted peer cannot choose its own bucket with a spoofed header.
+    assert client_ip("198.51.100.7", forwarded, trusted, "cf-connecting-ip") == "198.51.100.7"
+    assert client_ip("172.19.0.1", forwarded, (), "cf-connecting-ip") == "172.19.0.1"
+    assert client_ip("172.19.0.1", forwarded, trusted, None) == "172.19.0.1"
+    assert (
+        client_ip("172.19.0.1", {"cf-connecting-ip": "nonsense"}, trusted, "cf-connecting-ip") == "172.19.0.1"
+    )
+    assert client_ip("172.19.0.1", {}, trusted, "cf-connecting-ip") == "172.19.0.1"

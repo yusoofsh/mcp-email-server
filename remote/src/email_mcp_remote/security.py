@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from ipaddress import ip_address
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
@@ -11,6 +13,25 @@ from starlette.responses import JSONResponse
 from .auth import NO_STORE
 from .config import Settings
 from .store import StateFull, Store, digest
+
+
+def client_ip(peer: str, headers: Any, trusted_proxy_ips: tuple[str, ...], header_name: str | None) -> str:
+    """Rate-limit identity for one request.
+
+    A configured proxy header is honored only when the socket peer is itself a
+    configured trusted proxy, so an untrusted caller cannot choose its own bucket.
+    """
+    if header_name is None or peer not in trusted_proxy_ips:
+        return peer
+    raw = headers.get(header_name)
+    if raw is None:
+        raw = headers.get(header_name.encode("latin-1"))
+    if isinstance(raw, bytes):
+        raw = raw.decode("latin-1")
+    try:
+        return str(ip_address(str(raw).strip()))
+    except ValueError:
+        return peer
 
 
 class Boundary:
@@ -42,7 +63,12 @@ class Boundary:
             error, status = "invalid_origin", 403
         if len(scope.get("query_string", b"")) > 8192:
             error, status = "request_too_large", 413
-        ip = scope.get("client", ("unknown", 0))[0]
+        ip = client_ip(
+            scope.get("client", ("unknown", 0))[0],
+            headers,
+            self.settings.trusted_proxy_ips,
+            self.settings.client_ip_header,
+        )
         if path in {"/register", "/authorize", "/token", "/revoke", "/login"}:
             if not self.store.allow("http:global", 300, 60) or not self.store.allow(
                 "http:" + digest(str(ip)), 120, 60
