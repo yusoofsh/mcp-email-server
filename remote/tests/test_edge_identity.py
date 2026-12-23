@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import re
 import time
+from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -27,6 +30,7 @@ TEAM_DOMAIN = "team.cloudflareaccess.com"
 ISSUER = "https://" + TEAM_DOMAIN
 AUDIENCE = "edge-audience"
 KID = "edge-test-kid"
+EDGE_SUBJECT = "operator@example.com"
 CHALLENGE = base64.urlsafe_b64encode(b"c" * 32).decode().rstrip("=")
 
 
@@ -91,7 +95,7 @@ def verifier(key):
         ]
     }
     return EdgeIdentityVerifier(
-        EdgeIdentityConfig("cloudflare-access", TEAM_DOMAIN, (AUDIENCE,)),
+        EdgeIdentityConfig("cloudflare-access", TEAM_DOMAIN, (AUDIENCE,), (EDGE_SUBJECT,)),
         fetch=lambda url: document,
     )
 
@@ -148,19 +152,101 @@ def begin(client, client_id):
     )
 
 
-def test_edge_identity_skips_password_form(edge_app, key):
+def consent_form(client, location, key=None):
+    """Load the consent page and return the ticket-bound approve form."""
+    headers = {ASSERTION_HEADER: assertion(key, claims())} if key is not None else {}
+    response = client.get(location, headers=headers)
+    assert response.status_code == 200, response.text
+    csrf = re.search(r'name="csrf" value="([^"]+)"', response.text).group(1)
+    ticket = parse_qs(urlsplit(location).query)["ticket"][0]
+    return response, {"ticket": ticket, "csrf": csrf, "decision": "approve"}
+
+
+def test_edge_identity_requires_explicit_consent(edge_app, key):
     client, _ = edge_app
     started = begin(client, register(client))
     assert started.status_code == 302, started.text
     location = started.headers["location"]
     assert "/login?ticket=" in location
 
-    approved = client.get(location, headers={ASSERTION_HEADER: assertion(key, claims())})
+    # A verified proxy identity replaces the password, never the operator's approval.
+    page, form = consent_form(client, location, key)
+    assert "location" not in page.headers
+    assert 'name="password"' not in page.text
+    assert 'value="approve"' in page.text
+
+    approved = client.post("/login", data=form, headers={ASSERTION_HEADER: assertion(key, claims())})
     assert approved.status_code == 303, approved.text
     params = parse_qs(urlsplit(approved.headers["location"]).query)
     assert params["state"] == ["edge-state"]
     assert params["iss"] == [BASE]
     assert params["code"][0]
+
+
+def test_third_party_authorize_link_grants_no_token_without_consent(edge_app, key):
+    """A link the attacker sends the operator must not become a usable token."""
+    client, auth = edge_app
+    auth.config = replace(auth.config, redirect_uris=("*",))
+    attacker_callback = "https://attacker.example/oauth/callback"
+    client_id = register(client, attacker_callback)
+    verifier = "attacker-verifier-value-" + "x" * 44
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+
+    started = client.get(
+        "/authorize",
+        params={
+            "client_id": client_id,
+            "response_type": "code",
+            "redirect_uri": attacker_callback,
+            "scope": SCOPE,
+            "state": "attacker-state",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "resource": BASE + "/mcp",
+        },
+    )
+    login_link = started.headers["location"]
+
+    # The operator opens the link the attacker sent, authenticated by the proxy.
+    page = client.get(login_link, headers={ASSERTION_HEADER: assertion(key, claims())})
+    assert page.status_code == 200, page.text
+    assert "location" not in page.headers
+    assert attacker_callback in page.text
+
+    # No code was handed to the attacker's callback, so no token can be minted.
+    denied = client.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": client_id,
+            "code": "guessed-code",
+            "redirect_uri": attacker_callback,
+            "code_verifier": verifier,
+            "resource": BASE + "/mcp",
+        },
+    )
+    assert denied.status_code in (400, 401), denied.text
+
+
+def test_consent_ticket_is_single_use(edge_app, key):
+    client, _ = edge_app
+    location = begin(client, register(client)).headers["location"]
+    _, form = consent_form(client, location, key)
+    headers = {ASSERTION_HEADER: assertion(key, claims())}
+    assert client.post("/login", data=form, headers=headers).status_code == 303
+    replay = client.post("/login", data=form, headers=headers)
+    assert replay.status_code != 303
+    assert "location" not in replay.headers
+
+
+def test_edge_identity_rejects_subject_outside_allowlist(edge_app, key):
+    client, _ = edge_app
+    location = begin(client, register(client)).headers["location"]
+    page = client.get(
+        location, headers={ASSERTION_HEADER: assertion(key, claims(email="attacker@evil.example"))}
+    )
+    assert page.status_code == 200
+    assert 'name="password"' in page.text
 
 
 def test_absent_or_invalid_assertion_keeps_password_form(edge_app, key):
@@ -192,20 +278,28 @@ def test_verifier_rejects_untrusted_claims(verifier, key):
         assert verifier.subject({ASSERTION_HEADER: assertion(key, bad)}) is None
 
 
-def test_verifier_accepts_service_token_subject(verifier, key):
+def test_verifier_accepts_only_allowlisted_subject(verifier, key):
     token = assertion(key, claims(email="", sub="", common_name="abc.access"))
-    assert verifier.subject({ASSERTION_HEADER: token}) == "abc.access"
+    # An identity the operator did not name is refused, even with a valid signature.
+    assert verifier.subject({ASSERTION_HEADER: token}) is None
+    service = EdgeIdentityVerifier(replace(verifier._config, subjects=("abc.access",)), fetch=verifier._fetch)
+    assert service.subject({ASSERTION_HEADER: token}) == "abc.access"
 
 
 def test_from_env_validates_configuration():
-    assert EdgeIdentityVerifier.from_env("", "", "") is None
+    assert EdgeIdentityVerifier.from_env("", "", "", "") is None
     with pytest.raises(ValueError):
-        EdgeIdentityVerifier.from_env("okta", TEAM_DOMAIN, AUDIENCE)
+        EdgeIdentityVerifier.from_env("okta", TEAM_DOMAIN, AUDIENCE, EDGE_SUBJECT)
     with pytest.raises(ValueError):
-        EdgeIdentityVerifier.from_env("cloudflare-access", TEAM_DOMAIN, "")
+        EdgeIdentityVerifier.from_env("cloudflare-access", TEAM_DOMAIN, "", EDGE_SUBJECT)
     with pytest.raises(ValueError):
-        EdgeIdentityVerifier.from_env("cloudflare-access", "", AUDIENCE)
-    built = EdgeIdentityVerifier.from_env("cloudflare-access", "team.cloudflareaccess.com", "a,b")
+        EdgeIdentityVerifier.from_env("cloudflare-access", "", AUDIENCE, EDGE_SUBJECT)
+    # Fail closed: an enabled edge identity with no subject allowlist is a configuration error.
+    with pytest.raises(ValueError):
+        EdgeIdentityVerifier.from_env("cloudflare-access", TEAM_DOMAIN, AUDIENCE, "")
+    built = EdgeIdentityVerifier.from_env(
+        "cloudflare-access", "team.cloudflareaccess.com", "a,b", EDGE_SUBJECT
+    )
     assert built is not None
 
 
