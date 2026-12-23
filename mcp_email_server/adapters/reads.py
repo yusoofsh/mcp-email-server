@@ -273,16 +273,36 @@ def _default_downloads_directory() -> Path:
     return Path.home() / "Downloads"
 
 
+def _reject_hidden_destination(path: Path) -> None:
+    """Refuse a caller-chosen destination inside a hidden file or directory.
+
+    A prompt-injected client could otherwise name a private file such as
+    ``~/.ssh/authorized_keys`` and turn an attacker-authored attachment into a local
+    file-write primitive. The default Downloads destination is exempt because it is
+    not caller-chosen.
+    """
+    try:
+        path.relative_to(_default_downloads_directory())
+        return
+    except ValueError:
+        pass
+    relative = path.relative_to(path.anchor) if path.anchor else path
+    if any(part.startswith(".") and part != ".." for part in relative.parts):
+        raise PermissionError("Attachment destination must not use hidden path components")
+
+
 def _resolve_artifact_destination(save_path: str | None, attachment_name: str) -> Path:
     try:
-        requested = (
-            Path(save_path).expanduser()
-            if save_path is not None
-            else _default_downloads_directory()
-            / _DEFAULT_ATTACHMENT_DIRECTORY
-            / _safe_default_filename(attachment_name)
-        )
+        if save_path is None:
+            requested = (
+                _default_downloads_directory() / _DEFAULT_ATTACHMENT_DIRECTORY / _safe_default_filename(attachment_name)
+            )
+        else:
+            requested = Path(save_path).expanduser()
+            _reject_hidden_destination(requested)
         return Path(os.path.abspath(requested))
+    except PermissionError:
+        raise
     except (OSError, RuntimeError, ValueError) as exc:
         raise PermissionError("Attachment destination could not be resolved") from exc
 
@@ -446,6 +466,7 @@ class LocalArtifactWriter:
     @staticmethod
     def _write(save_path: str, payload: AttachmentPayload) -> str:
         path = Path(os.path.abspath(Path(save_path).expanduser()))
+        _reject_hidden_destination(path)
         if not _SECURE_ATTACHMENT_WRITES_SUPPORTED:
             raise PermissionError(
                 "Attachment download is unavailable because this platform cannot enforce secure destination traversal"
