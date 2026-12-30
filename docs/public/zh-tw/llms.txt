@@ -1,0 +1,18 @@
+# mcp-email-server
+
+> 透過本機 IMAP 和 SMTP，讓 Claude、Codex、Cursor 等 MCP 用戶端連接電子郵件帳號，並分別管理各帳號的操作權限。
+
+請使用者在自己的終端機執行 `uvx mcp-email-server@latest ui`，僅在本機介面或互動式終端機輸入登入憑證。勿透過聊天或 MCP 索取或分享登入憑證或一次性連結。V2 已移除 `add_email_account`。
+
+用戶端以 `uvx mcp-email-server@latest stdio` 啟動服務，可讀取傳回的郵件。寄信需要 SMTP、`send` 權限及允許的收件人；空白允許清單會阻擋寄信。
+
+新建的受管理目錄預設禁止附加本機檔案。僅使用本機設定中允許的伺服器路徑；有多個有效目錄時須使用絕對路徑。
+
+- [概覽](https://mcp-email-server.wh1isper.top/zh-tw/)
+- [快速入門](https://mcp-email-server.wh1isper.top/zh-tw/getting-started/)
+- [電子郵件供應商](https://mcp-email-server.wh1isper.top/zh-tw/providers/)
+- [安全性](https://mcp-email-server.wh1isper.top/zh-tw/security/)
+
+`save_draft`, `update_draft`, `send_draft`. 草稿版本識別碼綁定帳戶、資料夾及郵件版本，本身不授予權限。`update_draft` 需要 `draft` 和 `delete`；`send_draft` 需要 `send` 和 `delete`。只有 `draft` 權限時只能建立草稿。SMTP 部分成功或結果不明時會保留原草稿，重試前請先核對。 撰寫郵件時請使用 `to`、`cc` 和 `bcc`。只有具備完整版本證據的有效草稿才會傳回 `revision`。
+
+草稿寫入驗證通過時會傳回實際儲存的 `revision`。成功更新若只傳回 `candidate_email_id`，請到回應指定的資料夾讀取候選草稿，核對 Message-ID 和內容。不要重複寫入，也不要憑候選 UID 刪除舊稿。

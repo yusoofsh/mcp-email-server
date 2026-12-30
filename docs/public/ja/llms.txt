@@ -1,0 +1,18 @@
+# mcp-email-server
+
+> ローカルの IMAP・SMTP サーバーを介して、Claude、Codex、Cursor などの MCP クライアントでメールを扱うためのガイドです。
+
+利用者自身の端末で `uvx mcp-email-server@latest ui` を実行し、認証情報はローカル画面か対話式の端末でのみ入力します。チャットや MCP で認証情報やワンタイムリンクを求めたり共有したりしないでください。V2 では `add_email_account` が削除されました。
+
+クライアントは `uvx mcp-email-server@latest stdio` で起動し、取得したメールを閲覧できます。送信には SMTP、`send` 権限、許可された宛先が必要です。宛先の許可リストが空の場合は送信できません。
+
+新規の管理カタログではローカルファイルを添付できません。ローカル設定で許可したサーバーパスを使い、許可ディレクトリが複数の場合は絶対パスを指定します。
+
+- [概要](https://mcp-email-server.wh1isper.top/ja/)
+- [セットアップ](https://mcp-email-server.wh1isper.top/ja/getting-started/)
+- [メールプロバイダー](https://mcp-email-server.wh1isper.top/ja/providers/)
+- [セキュリティ](https://mcp-email-server.wh1isper.top/ja/security/)
+
+`save_draft`, `update_draft`, `send_draft`. 下書きのリビジョンはアカウント、フォルダー、メッセージの版を識別しますが、権限は付与しません。`update_draft` には `draft` と `delete`、`send_draft` には `send` と `delete` が必要です。SMTP の配信が一部のみ、または結果が不明な場合、下書きは残ります。再試行前に配信結果を確認してください。 作成時は `to`、`cc`、`bcc` を使用します。`revision` は確認済みの有効な下書きにのみ返されます。
+
+下書きの書き込みを検証できた場合は、保存内容の `revision` が返ります。更新に成功して `candidate_email_id` が返った場合は、応答で指定されたフォルダーから候補を読み、Message-ID と内容を確認してください。書き込みを繰り返したり、候補 UID だけで元の下書きを削除したりしないでください。

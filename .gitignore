@@ -45,9 +45,12 @@ htmlcov/
 .nox/
 .coverage
 .coverage.*
+/.coverage-e2e
+/.coverage-e2e.*
 .cache
 nosetests.xml
 coverage.xml
+/coverage-e2e.xml
 *.cover
 *.py,cover
 .hypothesis/
@@ -111,8 +114,11 @@ venv.bak/
 # Rope project settings
 .ropeproject
 
-# mkdocs documentation
+# Astro documentation
 /site
+/docs/.astro/
+/docs/node_modules/
+.wrangler/
 
 # mypy
 .mypy_cache/

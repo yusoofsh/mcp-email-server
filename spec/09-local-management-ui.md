@@ -35,7 +35,8 @@ In legacy mode it may inspect bounded status and guide/initiate migration. It
 MUST NOT remain a general legacy TOML editor.
 
 It MUST NOT browse/read email, render HTML email, compose/send, save, move,
-archive, delete, or expose arbitrary filesystem browsing.
+archive, delete, or expose arbitrary filesystem browsing. The explicit local
+source-directory chooser below is a human desktop interaction, not a browsing API.
 
 ## Command and Process Lifecycle
 
@@ -134,6 +135,16 @@ There is also no OpenAPI, Swagger, framework debug route, generic
 method-dispatch/RPC, filesystem route, mail route, metrics endpoint, or
 unauthenticated operational health endpoint.
 
+The policy editor may offer a dedicated `POST /api/policy/choose-attachment-directory`
+under the process route. It requires regular session, exact origin, CSRF, and
+empty JSON-object checks. An explicit user click opens at most one system
+folder dialog on the host with an available local desktop. A fixed isolated helper
+receives no paths or commands from the browser. It returns only one validated
+absolute directory selected by the user, or a bounded cancelled, busy or unavailable
+outcome. There is no directory listing, upload, catalog transaction, automatic
+permission grant, or MCP equivalent. The request does not hold a management lock;
+disconnection, timeout, and process shutdown reap the helper.
+
 ## Response Security Policy
 
 Every HTML, asset, JSON, success, and error response uses `Cache-Control:
@@ -203,13 +214,17 @@ There are exactly two primary destinations:
 
 The top-bar language selector is available at desktop and mobile widths,
 including on the launch and sign-out screens. **Auto** follows the first supported
-browser preference (English or Simplified Chinese) and falls back to English.
-**English** and **简体中文** override it immediately. Switching translates the
+browser preference and falls back to English. The closed locale registry pairs
+`en`, `zh-Hans`, `zh-Hant`, `ja`, `ko`, `de`, `fr`, `es`, and `pt-BR` with native
+labels and complete typed catalogs. Chinese matching uses the explicit script or
+likely subtags (`TW`, `HK`, `MO` select Traditional); Portuguese maps to `pt-BR`.
+Browser language changes apply immediately in Auto. An explicit choice overrides
+browser preferences. Switching translates the
 page title and language, controls, validation, and existing feedback without
 remounting the active workspace, discarding edits, or making API requests.
 User data, brand names without a localized form, and wire values stay unchanged.
 
-The only persisted UI preference is an explicit locale (`en` or `zh-Hans`) in
+The only persisted UI preference is an explicit registry locale in
 the `mcp-email-server:ui-language` `localStorage` entry. Auto removes this entry.
 Unknown stored values are ignored. If storage is denied, switching still works
 for the current page. The preference belongs to a browser profile and exact
@@ -245,8 +260,9 @@ Outlook / M365 guidance is also available as a standalone documentation link.
 The local preset table supplies credential hints and placeholders. Edit mode
 omits the picker and links to a guide inferred from the incoming endpoint or
 address. The **Password** workflow links to the matching provider guide when the
-address is recognized. Provider links use identical fixed anchors on the English
-or Simplified Chinese provider guide page, with
+address is recognized. Provider links use identical fixed anchors on the guide for the
+selected UI locale (respectively `/`, `/zh/`, `/zh-tw/`, `/ja/`, `/ko/`, `/de/`,
+`/fr/`, `/es/`, or `/pt-br/` followed by `providers/`), with
 `target="_blank" rel="noopener noreferrer"`; they contain no user input, account
 information, or session values. There is no network discovery, external asset
 load, or read-only connection preview.
@@ -273,8 +289,11 @@ technical source and version details folded. The user checks an explicit review
 box before the adapter submits the fixed `IMPORT` confirmation value.
 
 Visual styling uses a native UI sans-serif stack, compact but readable type
-scale, at least 44-pixel primary form controls, neutral black/white/gray hierarchy,
-restrained semantic attention colors from a pinned maintained color-token library,
+scale, at least 44-pixel primary form controls, one-pixel Slate dividers, and
+Ink on neutral surfaces. The local Open Fold SVG is both the header mark and
+favicon. It follows the OS color scheme. Terracotta identifies the current view,
+links, and keyboard focus; Jade, Amber, and Red retain their status meanings.
+The UI uses colors from a pinned maintained color-token library,
 locally packaged text-accompanied icons from a pinned maintained icon library,
 and bundled inline SVG marks for provider identity. Picker tiles expose pressed
 state and use five columns on desktop and two on narrow screens.
@@ -298,6 +317,15 @@ inherited from overridden grants and make effective read/write access clear.
 The fixed-five default applies to old and new configurations; no automatic
 read-only conversion or approval workflow is added. Mail operation semantics
 remain owned by spec 07; this is configuration, not a draft composer.
+
+The catalog and account editors share a per-directory list for the restricted
+local attachment mode from spec 04. Long paths wrap while not being edited; the
+narrow layout uses named icon controls. A local desktop chooser is the primary add
+action when available, with manual path entry alongside it; an absent or failed
+helper falls back to a focused manual entry. Accounts can reuse the global roots
+already in the policy view or enter a narrower path. A choice fills an existing
+blank row first, never adds a duplicate and remains unsaved editor state. Cancel
+and late responses after closing or changing mode do not change the list.
 
 Secret input state exists only in the active account editor or selected account
 **Password** component. It is cleared after every success, failure, or conflict;
@@ -363,3 +391,7 @@ MCP-App, or unintended source-map files enter artifacts.
 8. Wheel, sdist, wheel rebuilt from sdist without Node, isolated install, and
    local `uvx --no-open --port 0` under a PTY all serve a functioning
    authenticated UI with identical required asset hashes.
+9. The native chooser route rejects unauthenticated, cross-origin, nonempty and
+   non-CSRF requests without launching a dialog. Tests cover selection, cancellation,
+   unavailable and busy responses, child cleanup, manual focus, configured root
+   reuse, and no policy changes before Save.

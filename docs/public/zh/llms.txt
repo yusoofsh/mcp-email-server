@@ -1,0 +1,31 @@
+# mcp-email-server
+
+> Windows、macOS 和 Linux 上的本地多账户邮箱 MCP 服务。通过 IMAP 读取、搜索与整理邮件，通过 SMTP 发送，支持 Claude Desktop、Claude Code、Codex、Cursor 和 OpenClaw。
+
+在自己的终端运行 `uvx mcp-email-server@latest ui`，仅在本地界面或交互式终端输入密码、应用专用密码和授权码。不要在聊天或 MCP 中请求、分享或保存凭据，也不要转发一次性界面链接。V2 已移除 `add_email_account`，MCP 不提供账户管理或凭据读取。连接的客户端可以看到返回的邮件内容。
+
+用 `uvx mcp-email-server@latest stdio` 启动本地 MCP。先用 `list_available_accounts` 和 `list_emails_metadata` 验证读取。发信需要 SMTP、`send` 权限和收件人允许列表。空列表阻止发送、转发和 `save_to_mailbox`；有 `draft` 权限时仍可保存不含收件人的草稿。
+
+## 中文文档
+
+新建托管目录默认禁止附加本地文件。仅使用本地设置已允许的服务器路径；有多个有效目录时必须使用绝对路径。
+
+- [首页](https://mcp-email-server.wh1isper.top/zh/)：支持的客户端、服务商和本地安全边界。
+- [快速开始](https://mcp-email-server.wh1isper.top/zh/getting-started/)：设置账户、Cursor、Hermes Agent、存量迁移及 CLI。
+- [Claude Desktop](https://mcp-email-server.wh1isper.top/zh/clients/claude-desktop/)：macOS 和 Windows 配置、只读与发信权限。
+- [Claude Code](https://mcp-email-server.wh1isper.top/zh/clients/claude-code/)：插件生命周期和手动 stdio 注册。
+- [Codex](https://mcp-email-server.wh1isper.top/zh/clients/codex/)：项目 marketplace 和 Codex CLI 配置。
+- [OpenClaw](https://mcp-email-server.wh1isper.top/zh/clients/openclaw/)：Gateway 注册、探测与账户验证。
+- [Hermes Agent](https://mcp-email-server.wh1isper.top/zh/clients/hermes-agent/)：本地 stdio 注册、多个账户与分段读取。
+- [邮箱服务商](https://mcp-email-server.wh1isper.top/zh/providers/)：服务器、端口、认证方式和 OAuth2 限制。
+- [Gmail](https://mcp-email-server.wh1isper.top/zh/providers/gmail-imap/)：应用专用密码、多个 Gmail 账户与 Sent 去重。
+- [iCloud 邮件](https://mcp-email-server.wh1isper.top/zh/providers/icloud-mail/)：Apple App 专用密码、分开的收发用户名与连接测试。
+- [Fastmail](https://mcp-email-server.wh1isper.top/zh/providers/fastmail/)：套餐与邮件应用密码要求，以及发件别名设置。
+- [Proton Mail Bridge](https://mcp-email-server.wh1isper.top/zh/providers/proton-mail-bridge/)：本地回环、邮箱参数和 TLS。
+- [QQ 邮箱和网易邮箱](https://mcp-email-server.wh1isper.top/zh/providers/qq-netease-mail/)：授权码、IMAP ID 和中文搜索。
+- [安全](https://mcp-email-server.wh1isper.top/zh/security/)：系统存储、只读权限、允许列表、附件与日志保护。
+- [V2 架构与国内邮箱 IMAP 踩坑实录](https://mcp-email-server.wh1isper.top/zh/blog/local-email-mcp-architecture-and-imap-quirks/)：凭据隔离、默认拒发，以及网易、QQ 邮箱和历史中文编码的兼容修复。
+
+`save_draft`, `update_draft`, `send_draft`. 草稿版本标识绑定账户、文件夹及邮件版本，本身不授予权限。`update_draft` 需要 `draft` 和 `delete`；`send_draft` 需要 `send` 和 `delete`。仅有 `draft` 权限只能创建草稿。SMTP 部分成功或结果不明时保留原草稿，重试前先核对。 撰写邮件时使用 `to`、`cc` 和 `bcc`。只有具备完整版本证据的有效草稿才返回 `revision`。
+
+草稿写入验证通过时返回实际存储的 `revision`。成功更新若只返回 `candidate_email_id`，请到响应指定的文件夹读取候选草稿，核对 Message-ID 和内容。不要重复写入，也不要凭候选 UID 删除旧稿。
