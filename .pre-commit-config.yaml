@@ -6,12 +6,6 @@ repos:
       - id: check-merge-conflict
       - id: check-toml
       - id: check-yaml
-        exclude: ^mkdocs\.yml$
-      # MkDocs uses a Python function tag for the Mermaid fence formatter.
-      - id: check-yaml
-        name: check MkDocs YAML syntax
-        files: ^mkdocs\.yml$
-        args: [--unsafe]
       # The embedded-asset manifest pins the exact bytes Vite emits.
       - id: end-of-file-fixer
         exclude: ^mcp_email_server/web_ui/static/assets/

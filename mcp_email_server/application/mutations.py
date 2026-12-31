@@ -4,8 +4,8 @@ import asyncio
 import json
 from collections.abc import Awaitable
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
+from weakref import WeakValueDictionary
 
 from mcp_email_server.application.limits import (
     APPLICATION_LIMITS,
@@ -19,9 +19,28 @@ from mcp_email_server.application.mutation_policy import (
     DEFAULT_ALLOWED_MUTATIONS,
     MutationClass,
     require_append_permissions,
+    require_draft_permissions,
     require_mutation,
 )
 from mcp_email_server.application.senders import SenderEntries, resolve_sender, validate_from_address
+from mcp_email_server.attachment_sources import AttachmentSourcePolicy, LoadedAttachment, load_local_attachments
+from mcp_email_server.emails.mime_document import (
+    DraftEdits,
+    DraftWriteEvidence,
+    RevisedDraft,
+    draft_addresses,
+    draft_summary,
+    parse_document,
+)
+from mcp_email_server.emails.mutation_results import (
+    DRAFT_CANDIDATE_WARNING,
+    DRAFT_RECONCILE_WARNING,
+    DRAFT_REREAD_WARNING,
+    DraftCleanupStatus,
+    DraftMutationResult,
+    DraftSummary,
+)
+from mcp_email_server.emails.revision import MAX_REVISION_CHARS, DraftConflictError, canonical_mailbox
 from mcp_email_server.imap_keywords import ImapKeywordRegistry
 
 MutationStatus = Literal["succeeded", "failed", "unknown"]
@@ -74,6 +93,8 @@ class MutationAccountSnapshot:
     tag_registry: ImapKeywordRegistry = field(default_factory=ImapKeywordRegistry)
     allowed_mutations: tuple[MutationClass, ...] = DEFAULT_ALLOWED_MUTATIONS
     drafts_mailbox: str | None = None
+    incoming_fingerprint: str | None = None
+    attachment_source_policy: AttachmentSourcePolicy = field(default_factory=AttachmentSourcePolicy)
 
     def sender(self, requested: str | None) -> tuple[str, str]:
         return resolve_sender(requested, self.email_address, self.full_name, self.allowed_from_addresses)
@@ -110,6 +131,29 @@ def _timeout_batch(targets: tuple[str, ...]) -> BatchMutationOutcome:
     )
 
 
+def validate_draft_result_budget(
+    summary: DraftSummary, *, mailbox: str, message_id: str, previous_email_id: str | None = None
+) -> None:
+    # Reserve space for provider-assigned evidence, which is unknown before the write.
+    largest_receipt = DraftMutationResult(
+        **summary.model_dump(),
+        status="succeeded",
+        mailbox=mailbox,
+        email_id=str(APPLICATION_LIMITS.maximum_imap_uid),
+        message_id=message_id,
+        revision="x" * MAX_REVISION_CHARS,
+        previous_email_id=previous_email_id,
+        candidate_email_id=str(APPLICATION_LIMITS.maximum_imap_uid) if previous_email_id is not None else None,
+        cleanup_status="skipped_unverified" if previous_email_id is not None else None,
+        reconciliation_needed=False,  # JSON `false` is longer than `true`.
+        warnings=[max((DRAFT_CANDIDATE_WARNING, DRAFT_RECONCILE_WARNING, DRAFT_REREAD_WARNING), key=len)],
+    )
+    try:
+        validate_serialized_result(largest_receipt.model_dump_json().encode())
+    except ValueError:
+        raise ValueError("limit_exceeded: draft summary is too large to return; no changes made") from None
+
+
 @dataclass(frozen=True)
 class AppendMutationOutcome:
     status: MutationStatus
@@ -118,6 +162,9 @@ class AppendMutationOutcome:
     mailbox: str | None = None
     detail: str | None = None
     reconciliation_needed: bool = False
+
+    revision: str | None = None
+    draft_summary: DraftSummary | None = None
 
     def __post_init__(self) -> None:
         if self.status == "unknown" and not self.reconciliation_needed:
@@ -143,6 +190,7 @@ class SentCopyMutationOutcome:
     status: SentCopyStatus
     mailbox: str | None = None
     detail: str | None = None
+    email_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +201,8 @@ class SendMutationOutcome:
     # Carried from the delivery effect, never from composition: an ambiguous or
     # failed submission reports no identifier rather than one it cannot vouch for.
     message_id: str | None = None
+
+    draft_cleanup_status: DraftCleanupStatus | None = None
 
     def __post_init__(self) -> None:
         ambiguous = any(item.status == "unknown" for item in self.delivery) or self.sent_copy.status == "unknown"
@@ -340,14 +390,18 @@ class ComposeCommand:
     account_name: str
     recipients: tuple[str, ...]
     subject: str
-    body: str
+    body: str | None
     cc: tuple[str, ...] = ()
     bcc: tuple[str, ...] = ()
     html: bool = False
     attachments: tuple[str, ...] = ()
     in_reply_to: str | None = None
     references: str | None = None
+    html_body: str | None = field(default=None, kw_only=True)
+    reply_to: str | None = field(default=None, kw_only=True)
     from_address: str | None = field(default=None, kw_only=True)
+
+    loaded_attachments: tuple[LoadedAttachment, ...] = field(default=(), kw_only=True, repr=False)
 
     def validate(self) -> None:
         self._validate_compose()
@@ -357,7 +411,8 @@ class ComposeCommand:
         if self.from_address is not None:
             validate_from_address(self.from_address)
         _validate_recipients((*self.recipients, *self.cc, *self.bcc), allow_empty=allow_recipientless)
-        _validate_content(self.subject, self.body, self.attachments)
+        _validate_content(self.subject, self.body, self.attachments, html_body=self.html_body)
+        _validate_optional_header("reply_to", self.reply_to)
         _validate_optional_header("in_reply_to", self.in_reply_to)
         _validate_optional_header("references", self.references)
         if self.in_reply_to is not None:
@@ -401,11 +456,75 @@ class SaveDraftCommand(ComposeCommand):
 
 @dataclass(frozen=True)
 class SendCommand(ComposeCommand):
+    pass
+
+
+@dataclass(frozen=True)
+class DraftTarget:
+    account_name: str
+    email_id: str
+    expected_revision: str
+
+    def validate(self) -> None:
+        _validate_account_name(self.account_name)
+        validate_imap_uid(self.email_id, field_name="email_id")
+        if not self.expected_revision.startswith("rev1_") or len(self.expected_revision) > MAX_REVISION_CHARS:
+            raise DraftConflictError()
+
+
+ComposeCommandT = TypeVar("ComposeCommandT", bound=ComposeCommand)
+
+
+@dataclass(frozen=True)
+class UpdateDraftCommand(DraftTarget):
+    subject: str | None = None
+    body: str | None = None
+    html_body: str | None = None
+    clear_html: bool = False
+    recipients: tuple[str, ...] | None = None
+    cc: tuple[str, ...] | None = None
+    bcc: tuple[str, ...] | None = None
     reply_to: str | None = None
+    from_address: str | None = None
+    add_attachments: tuple[str, ...] = ()
+    remove_attachment_ids: tuple[str, ...] = ()
+    loaded_attachments: tuple[LoadedAttachment, ...] = field(default=(), kw_only=True, repr=False)
 
     def validate(self) -> None:
         super().validate()
+        _validate_content(
+            self.subject or "",
+            self.body if self.body is not None else "",
+            self.add_attachments,
+            html_body=self.html_body,
+        )
         _validate_optional_header("reply_to", self.reply_to)
+        if self.from_address is not None:
+            validate_from_address(self.from_address)
+        _validate_recipients((*(self.recipients or ()), *(self.cc or ()), *(self.bcc or ())), allow_empty=True)
+        if len(self.remove_attachment_ids) > APPLICATION_LIMITS.attachments:
+            raise ValueError("Too many attachment removal selectors")
+        if any(not selector.startswith("outer:") for selector in self.remove_attachment_ids):
+            raise ValueError("invalid_attachment: only outer attachment IDs can be removed")
+        if not (
+            any(
+                value is not None
+                for value in (
+                    self.subject,
+                    self.body,
+                    self.html_body,
+                    self.recipients,
+                    self.cc,
+                    self.bcc,
+                    self.reply_to,
+                    self.from_address,
+                )
+            )
+            or self.clear_html
+            or self.add_attachments
+            or self.remove_attachment_ids
+        ):
+            raise ValueError("invalid_edit: provide at least one effective draft change")
 
 
 @dataclass(frozen=True)
@@ -452,7 +571,7 @@ class ForwardCommand(ComposeCommand):
         # sharing the attachment budget with forwarded parts (attachments).
         if self.subject:
             raise ValueError("forward subject is derived from the source message and must be empty")
-        if self.html:
+        if self.html or self.html_body is not None:
             raise ValueError("forwarded content is composed as plain text; html is not supported")
         if self.attachments:
             raise ValueError("forward does not accept caller attachments; the source's parts are re-attached")
@@ -503,6 +622,29 @@ class MutationProvider(Protocol):
         command: CreateMailboxCommand,
         account: MutationAccountSnapshot,
     ) -> MailboxCreationStatus: ...
+
+    async def read_draft(self, target: DraftTarget, mailbox: str, account: MutationAccountSnapshot) -> bytes: ...
+
+    def revise_draft(
+        self, raw: bytes, edits: DraftEdits, command: UpdateDraftCommand, account: MutationAccountSnapshot
+    ) -> RevisedDraft: ...
+
+    async def write_draft(
+        self,
+        target: DraftTarget,
+        mailbox: str,
+        revised: RevisedDraft,
+        policy: ComposeCommand,
+        account: MutationAccountSnapshot,
+    ) -> DraftWriteEvidence: ...
+
+    async def cleanup_draft(
+        self, target: DraftTarget, mailbox: str, account: MutationAccountSnapshot
+    ) -> DraftCleanupStatus: ...
+
+    async def submit_draft(
+        self, raw: bytes, policy: ComposeCommand, account: MutationAccountSnapshot
+    ) -> DeliveryMutationOutcome: ...
 
     async def find_drafts_mailbox(self) -> str: ...
 
@@ -609,17 +751,23 @@ def _validate_recipients(recipients: tuple[str, ...], *, allow_empty: bool = Fal
         raise ValueError("each recipient value must contain exactly one email address")
 
 
-def _validate_content(subject: str, body: str, attachments: tuple[str, ...]) -> None:
-    if not isinstance(body, str):
-        raise ValueError("body must be a string")  # noqa: TRY004 - stable validation contract
+def _validate_content(
+    subject: str, body: str | None, attachments: tuple[str, ...], *, html_body: str | None = None
+) -> None:
+    if body is None and html_body is None:
+        raise ValueError("invalid_body: provide body, html_body, or both")
     validate_controlled_string(
         subject,
         field_name="subject",
         maximum_bytes=APPLICATION_LIMITS.subject_bytes,
         allow_empty=True,
     )
-    if len(body.encode("utf-8")) > APPLICATION_LIMITS.body_bytes:
-        raise ValueError(f"body exceeds {APPLICATION_LIMITS.body_bytes} bytes")
+    for name, value in (("body", body), ("html_body", html_body)):
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError(f"{name} must be a string")
+            if len(value.encode("utf-8")) > APPLICATION_LIMITS.body_bytes:
+                raise ValueError(f"{name} exceeds {APPLICATION_LIMITS.body_bytes} bytes")
     _validate_attachment_paths(attachments)
 
 
@@ -627,8 +775,7 @@ def _validate_attachment_paths(attachments: tuple[str, ...]) -> None:
     """Bound caller-supplied attachment paths without touching the filesystem.
 
     Command validation runs before account authority is known, so it stays
-    purely syntactic. Filesystem size evidence is gathered separately by
-    ``_preflight_attachment_sizes`` once the request has been authorized.
+    purely syntactic. The opened authority controls the later bounded load.
     """
 
     if len(attachments) > APPLICATION_LIMITS.attachments:
@@ -643,31 +790,34 @@ def _validate_attachment_paths(attachments: tuple[str, ...]) -> None:
         )
 
 
-def _preflight_attachment_sizes(attachments: tuple[str, ...]) -> None:
-    """Bound attachment sizes from filesystem metadata before a provider effect.
+async def _load_attachment_inputs(
+    paths: tuple[str, ...], account: MutationAccountSnapshot
+) -> tuple[LoadedAttachment, ...]:
+    if not paths:
+        return ()
+    try:
+        return await asyncio.to_thread(
+            load_local_attachments,
+            paths,
+            account.attachment_source_policy,
+            maximum_file_bytes=APPLICATION_LIMITS.attachment_bytes,
+            maximum_total_bytes=APPLICATION_LIMITS.total_attachment_bytes,
+        )
+    except FileNotFoundError:
+        raise PermissionError("Local attachment could not be opened safely") from None
 
-    Callers invoke this only after account resolution, send capability, and
-    recipient policy have accepted the request. A rejected request therefore
-    never stats caller-supplied paths, which on Windows could otherwise open an
-    SMB/WebDAV session for a UNC path the request was never allowed to use.
-    """
 
-    total_size = 0
-    for raw_path in attachments:
-        path = Path(raw_path)
-        try:
-            metadata = path.stat()
-        except OSError:
-            # Preserve the classic composer as the owner of path-specific errors.
-            continue
-        if not path.is_file():
-            continue
-        size = metadata.st_size
-        if size > APPLICATION_LIMITS.attachment_bytes:
-            raise ValueError(f"an attachment exceeds {APPLICATION_LIMITS.attachment_bytes} bytes")
-        total_size += size
-        if total_size > APPLICATION_LIMITS.total_attachment_bytes:
-            raise ValueError(f"attachments exceed {APPLICATION_LIMITS.total_attachment_bytes} bytes in total")
+def _require_attachment_sources(paths: tuple[str, ...], account: MutationAccountSnapshot) -> None:
+    if paths:
+        account.attachment_source_policy.require_enabled()
+
+
+async def _prepare_compose_attachments(command: ComposeCommandT, account: MutationAccountSnapshot) -> ComposeCommandT:
+    if not command.attachments:
+        return command
+    return replace(
+        command, attachments=(), loaded_attachments=await _load_attachment_inputs(command.attachments, account)
+    )
 
 
 def _forwarded_subject(subject: str) -> str:
@@ -685,7 +835,7 @@ def _forwarded_body(note: str, block: str) -> str:
 def _validate_forward_source(source: ForwardSource) -> None:
     """Bound in-memory forwarded parts before any delivery.
 
-    ``_preflight_attachment_sizes`` bounds caller-supplied filesystem paths; forwarded
+    ``_load_attachment_inputs`` bounds caller-supplied filesystem paths; forwarded
     parts never touch the filesystem, so their declared sizes are bounded here
     against the same limits. The derived subject and body are validated once,
     by ``ComposeCommand.validate`` on the derived command — not duplicated here.
@@ -892,6 +1042,8 @@ def _validate_sent_copy_result(outcome: SentCopyMutationOutcome) -> SentCopyMuta
             maximum_bytes=APPLICATION_LIMITS.mailbox_bytes,
         )
     _validate_result_detail(outcome.detail)
+    if outcome.email_id is not None:
+        validate_imap_uid(outcome.email_id, field_name="sent-copy email_id")
     return outcome
 
 
@@ -1113,10 +1265,11 @@ class SaveToMailboxService(_MutationWorkflow):
         account = self._resolve(command.account_name)
         require_append_permissions(account.allowed_mutations, command.flags)
         _validate_compose_policy(command, account)
+        _require_attachment_sources(command.attachments, account)
         access = self._open(account)
         require_append_permissions(access.account.allowed_mutations, command.flags)
         _validate_compose_policy(command, access.account)
-        _preflight_attachment_sizes(command.attachments)
+        command = await _prepare_compose_attachments(command, access.account)
         try:
             outcome = _validate_append_result(
                 await _bounded_provider_effect(access.provider.save_to_mailbox(command, access.account))
@@ -1150,22 +1303,24 @@ class SaveDraftService(_MutationWorkflow):
     async def execute(self, command: SaveDraftCommand) -> AppendMutationOutcome:
         command.validate()
         account = self._resolve(command.account_name)
-        require_mutation(account.allowed_mutations, "draft")
+        require_draft_permissions(account.allowed_mutations, "save")
         _validate_compose_policy(command, account)
+        _require_attachment_sources(command.attachments, account)
         access = self._open(account)
-        require_mutation(access.account.allowed_mutations, "draft")
+        require_draft_permissions(access.account.allowed_mutations, "save")
         _validate_compose_policy(command, access.account)
+        _require_attachment_sources(command.attachments, access.account)
         mailbox = access.account.drafts_mailbox
         if mailbox is None:
             mailbox = await _bounded_provider_effect(access.provider.find_drafts_mailbox())
         validate_mailbox_name(mailbox)
         # Discovery is a read; reopen fresh authority before the independent APPEND.
         access = self._open(account)
-        require_mutation(access.account.allowed_mutations, "draft")
+        require_draft_permissions(access.account.allowed_mutations, "save")
         if access.account.drafts_mailbox != account.drafts_mailbox:
             raise PermissionError("Draft mailbox authority changed; retry")
         _validate_compose_policy(command, access.account)
-        _preflight_attachment_sizes(command.attachments)
+        command = await _prepare_compose_attachments(command, access.account)
         append = DraftAppendCommand(**vars(command), mailbox=mailbox, flags=(r"\Draft",))
         try:
             outcome = _validate_append_result(
@@ -1344,11 +1499,12 @@ class SendService(_MutationWorkflow):
         # presence, so both submission workflows check the same non-secret flag.
         self._require_send_capability(account)
         _validate_compose_policy(command, account)
+        _require_attachment_sources(command.attachments, account)
         access = self._open(account, purpose="outgoing")
         require_mutation(access.account.allowed_mutations, "send")
         self._require_send_capability(access.account)
         _validate_compose_policy(command, access.account)
-        _preflight_attachment_sizes(command.attachments)
+        command = await _prepare_compose_attachments(command, access.account)
         try:
             delivery = _validate_delivery_result(
                 await _bounded_provider_effect(access.provider.send(command, access.account))
@@ -1387,7 +1543,7 @@ class ForwardService(_MutationWorkflow):
         forwarded = replace(
             command,
             subject=_forwarded_subject(source.subject),
-            body=_forwarded_body(command.body, source.body_text),
+            body=_forwarded_body(command.body or "", source.body_text),
         )
         # The derived command carries the derived subject, so it revalidates
         # through the shared compose contract; ForwardCommand.validate's input
@@ -1411,12 +1567,239 @@ class ForwardService(_MutationWorkflow):
         return await self._complete_send(access.account, delivery, forwarded)
 
 
+def _draft_update_warnings(written: DraftWriteEvidence, reconcile: bool) -> list[str]:
+    if written.candidate_email_id is not None:
+        return [DRAFT_CANDIDATE_WARNING]
+    if written.status == "succeeded" and written.revision is None:
+        return [DRAFT_REREAD_WARNING]
+    return [DRAFT_RECONCILE_WARNING] if reconcile else []
+
+
+class DraftLifecycleService(_MutationWorkflow):
+    def __init__(
+        self,
+        accounts: MutationAccountAuthority,
+        providers: MutationProviderFactory,
+        projections: MutationProjectionFactory,
+    ) -> None:
+        super().__init__(accounts, providers, projections)
+        self._draft_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
+
+    def _lock(self, target: DraftTarget) -> asyncio.Lock:
+        key = (target.account_name, target.email_id)
+        lock = self._draft_locks.get(key)
+        if lock is not None and lock.locked():
+            raise ValueError("draft_busy: another request is operating on this draft; reconcile its result first")
+        if lock is None:
+            lock = asyncio.Lock()
+            self._draft_locks[key] = lock
+        return lock
+
+    async def _drafts(self, account: MutationAccountSnapshot, access: MutationProviderAccess) -> str:
+        mailbox = access.account.drafts_mailbox
+        if mailbox is None:
+            mailbox = await _bounded_provider_effect(access.provider.find_drafts_mailbox())
+        validate_mailbox_name(mailbox)
+        if (access.account.drafts_mailbox, access.account.incoming_fingerprint) != (
+            account.drafts_mailbox,
+            account.incoming_fingerprint,
+        ):
+            raise DraftConflictError()
+        return canonical_mailbox(mailbox)
+
+    def _access(self, account: MutationAccountSnapshot, grant: MutationClass) -> MutationProviderAccess:
+        action = "update" if grant == "draft" else "send"
+        require_draft_permissions(account.allowed_mutations, action)
+        access = self._open(account)
+        require_draft_permissions(access.account.allowed_mutations, action)
+        return access
+
+    async def _cleanup(self, account: MutationAccountSnapshot, target: DraftTarget, mailbox: str) -> DraftCleanupStatus:
+        try:
+            fresh = self._open(account)
+            require_mutation(fresh.account.allowed_mutations, "delete")
+            if await self._drafts(account, fresh) != mailbox:
+                return "skipped_conflict"
+            return await _bounded_provider_effect(fresh.provider.cleanup_draft(target, mailbox, fresh.account))
+        except DraftConflictError:
+            return "skipped_conflict"
+        except TimeoutError:
+            return "unknown"
+        except (Exception, asyncio.CancelledError):
+            return "failed"
+
+    async def update(self, command: UpdateDraftCommand) -> DraftMutationResult:
+        command.validate()
+        async with self._lock(command):
+            return await self._update(command)
+
+    async def _update(self, command: UpdateDraftCommand) -> DraftMutationResult:
+        account = self._resolve(command.account_name)
+        require_draft_permissions(account.allowed_mutations, "update")
+        _require_attachment_sources(command.add_attachments, account)
+        access = self._access(account, "draft")
+        _require_attachment_sources(command.add_attachments, access.account)
+        mailbox = await self._drafts(account, access)
+        raw = await _bounded_provider_effect(access.provider.read_draft(command, mailbox, access.account))
+        original = draft_addresses(parse_document(raw))
+        policy_preview = ComposeCommand(
+            account.account_name,
+            original.to if command.recipients is None else command.recipients,
+            "",
+            "",
+            cc=original.cc if command.cc is None else command.cc,
+            bcc=original.bcc if command.bcc is None else command.bcc,
+            from_address=command.from_address or original.sender,
+        )
+        _validate_compose_policy(policy_preview, access.account)
+        source_policy = access.account.attachment_source_policy
+        if command.add_attachments:
+            current = self._accounts.resolve(command.account_name, expected_mode=account.mode)
+            require_draft_permissions(current.allowed_mutations, "update")
+            if (current.drafts_mailbox, current.incoming_fingerprint, current.allowed_senders) != (
+                access.account.drafts_mailbox,
+                access.account.incoming_fingerprint,
+                access.account.allowed_senders,
+            ):
+                raise DraftConflictError()
+            _validate_compose_policy(policy_preview, current)
+            source_policy = current.attachment_source_policy
+            command = replace(
+                command,
+                add_attachments=(),
+                loaded_attachments=await _load_attachment_inputs(command.add_attachments, current),
+            )
+        revised = access.provider.revise_draft(
+            raw,
+            DraftEdits(
+                subject=command.subject,
+                body=command.body,
+                html_body=command.html_body,
+                clear_html=command.clear_html,
+                recipients=command.recipients,
+                cc=command.cc,
+                bcc=command.bcc,
+                reply_to=command.reply_to,
+                remove_attachment_ids=command.remove_attachment_ids,
+            ),
+            command,
+            access.account,
+        )
+        policy = ComposeCommand(
+            account.account_name,
+            revised.addresses.to,
+            "",
+            "",
+            cc=revised.addresses.cc,
+            bcc=revised.addresses.bcc,
+            from_address=revised.addresses.sender,
+        )
+        _validate_recipients(revised.addresses.recipients, allow_empty=True)
+        access = self._access(self._accounts.resolve(command.account_name, expected_mode=account.mode), "draft")
+        if await self._drafts(account, access) != mailbox:
+            raise DraftConflictError()
+        _validate_compose_policy(policy, access.account)
+        if command.loaded_attachments and access.account.attachment_source_policy != source_policy:
+            raise PermissionError("Local attachment source policy changed; retry")
+        summary = draft_summary(revised.message)
+        message_id = str(revised.message["Message-ID"])
+        validate_draft_result_budget(
+            summary, mailbox=mailbox, message_id=message_id, previous_email_id=command.email_id
+        )
+        try:
+            written = await _bounded_provider_effect(
+                access.provider.write_draft(command, mailbox, revised, policy, access.account)
+            )
+        except TimeoutError:
+            written = DraftWriteEvidence("unknown")
+        cleanup: DraftCleanupStatus | None = None
+        if written.status == "succeeded":
+            if written.replaced:
+                cleanup = "replaced"
+            elif not written.cleanup_verified:
+                cleanup = "skipped_unverified"
+            else:
+                cleanup = await self._cleanup(account, command, mailbox)
+        invalidated = await self._invalidate(account, (mailbox,))
+        reconcile = written.revision is None or cleanup not in ("replaced", "deleted") or not invalidated
+        return DraftMutationResult(
+            **summary.model_dump(),
+            previous_email_id=command.email_id,
+            status=written.status,
+            mailbox=mailbox,
+            email_id=written.email_id,
+            revision=written.revision,
+            message_id=message_id,
+            candidate_email_id=written.candidate_email_id,
+            cleanup_status=cleanup,
+            reconciliation_needed=reconcile,
+            warnings=_draft_update_warnings(written, reconcile),
+        )
+
+    async def send(self, target: DraftTarget) -> SendMutationOutcome:
+        target.validate()
+        async with self._lock(target):
+            return await self._send(target)
+
+    async def _send(self, target: DraftTarget) -> SendMutationOutcome:
+        account = self._resolve(target.account_name)
+        require_draft_permissions(account.allowed_mutations, "send")
+        self._require_send_capability(account)
+        access = self._access(account, "send")
+        mailbox = await self._drafts(account, access)
+        raw = await _bounded_provider_effect(access.provider.read_draft(target, mailbox, access.account))
+        addresses = draft_addresses(parse_document(raw, for_revision=False))
+        _validate_recipients(addresses.recipients)
+        policy = ComposeCommand(
+            account.account_name,
+            addresses.to,
+            "",
+            "",
+            cc=addresses.cc,
+            bcc=addresses.bcc,
+            from_address=addresses.sender,
+        )
+        outgoing = self._open(account, purpose="outgoing")
+        require_draft_permissions(outgoing.account.allowed_mutations, "send")
+        if (
+            outgoing.account.drafts_mailbox,
+            outgoing.account.incoming_fingerprint,
+            outgoing.account.allowed_senders,
+        ) != (
+            access.account.drafts_mailbox,
+            access.account.incoming_fingerprint,
+            access.account.allowed_senders,
+        ):
+            raise DraftConflictError()
+        _validate_compose_policy(policy, outgoing.account)
+        try:
+            delivery = _validate_delivery_result(
+                await _bounded_provider_effect(outgoing.provider.submit_draft(raw, policy, outgoing.account))
+            )
+        except TimeoutError:
+            return self._delivery_timeout(policy)
+        outcome = await self._complete_send(outgoing.account, delivery, policy)
+        if not all(item.status == "succeeded" for item in delivery.outcomes):
+            # A partly delivered draft is retained: never lose undelivered recipients or replay accepted ones.
+            return replace(
+                outcome, reconciliation_needed=outcome.reconciliation_needed or delivery.has_accepted_recipient
+            )
+        cleanup = await self._cleanup(account, target, mailbox)
+        invalidated = await self._invalidate(account, (mailbox,))
+        return replace(
+            outcome,
+            draft_cleanup_status=cleanup,
+            reconciliation_needed=outcome.reconciliation_needed or cleanup != "deleted" or not invalidated,
+        )
+
+
 @dataclass(frozen=True)
 class MutationServices:
     set_flags: SetEmailFlagsService
     set_tags: SetEmailTagsService
     mark_read: MarkReadService
     save_draft: SaveDraftService
+    draft_lifecycle: DraftLifecycleService
     save_to_mailbox: SaveToMailboxService
     delete: DeleteService
     move: MoveService
@@ -1439,6 +1822,7 @@ class MutationServices:
             set_tags=SetEmailTagsService(*arguments),
             mark_read=MarkReadService(set_flags),
             save_draft=SaveDraftService(*arguments),
+            draft_lifecycle=DraftLifecycleService(*arguments),
             save_to_mailbox=SaveToMailboxService(*arguments),
             delete=DeleteService(*arguments),
             move=MoveService(*arguments),

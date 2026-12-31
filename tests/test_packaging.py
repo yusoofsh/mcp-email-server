@@ -298,7 +298,9 @@ def test_distribution_is_node_free_and_embeds_reproducible_ui(tmp_path: Path) ->
         if path.is_file()
     }
     assert packaged == staged
-    assert set(packaged) >= {"index.html", "THIRD_PARTY_NOTICES.md"}
+    assert set(packaged) >= {"index.html", "THIRD_PARTY_NOTICES.md", "mark.svg"}
+    assert b'href="./mark.svg"' in packaged["index.html"]
+    assert packaged["mark.svg"] == (REPOSITORY / "frontend/public/mark.svg").read_bytes()
     assert any(name.startswith("assets/") and name.endswith(".js") for name in packaged)
     assert any(name.startswith("assets/") and name.endswith(".css") for name in packaged)
     assert not any(name.endswith(".map") for name in packaged)
@@ -312,6 +314,8 @@ def test_distribution_is_node_free_and_embeds_reproducible_ui(tmp_path: Path) ->
         "frontend/THIRD_PARTY_NOTICES.md",
         "frontend/embedded-assets.json",
         "frontend/src/App.tsx",
+        "frontend/public/mark.svg",
+        "mcp_email_server/web_ui/static/mark.svg",
         "frontend/e2e/local-management.spec.ts",
         "frontend/playwright.config.ts",
         "mcp_email_server/web_ui/static/index.html",
@@ -331,13 +335,20 @@ def test_distribution_is_node_free_and_embeds_reproducible_ui(tmp_path: Path) ->
         "deploy/compose.yaml",
         "glama.json",
         "README.zh-CN.md",
-        "mkdocs.zh.yml",
-        "docs_overrides/main.html",
-        "docs_zh/index.md",
+        "docs/package.json",
+        "docs/package-lock.json",
+        "docs/astro.config.mjs",
+        "docs/scripts/verify.mjs",
+        "docs/public/favicon.svg",
+        "docs/src/content/docs/index.mdx",
+        "docs/src/content/docs/zh/index.mdx",
+        "docs/src/content/docs/pt-br/providers.md",
         "server.json",
         "plugins/mcp-email-server/.codex-plugin/plugin.json",
         "plugins/mcp-email-server/.claude-plugin/plugin.json",
         "plugins/mcp-email-server/.mcp.json",
+        "plugins/mcp-email-server/assets/mark.svg",
+        "plugins/mcp-email-server/assets/mark-light.svg",
         "plugins/mcp-email-server/skills/safe-email-operations/SKILL.md",
         "plugins/mcp-email-server/skills/safe-email-operations/references/installation.md",
         "plugins/mcp-email-server/skills/safe-email-operations/references/safe-commands.md",
@@ -352,13 +363,20 @@ def test_distribution_is_node_free_and_embeds_reproducible_ui(tmp_path: Path) ->
         "LICENSE",
     ):
         assert (source / required).is_file()
-    assert not (source / "frontend/node_modules").exists()
+    for path in ("frontend/node_modules", "docs/node_modules", "docs/.astro", "site"):
+        assert not (source / path).exists()
     assert not (source / "frontend/dist").exists()
     assert not (source / "frontend/test-results").exists()
     assert not (source / "frontend/playwright-report").exists()
     assert not (source / ".github/assets").exists()
-    screenshot_names = {"ui-accounts.png", "ui-add-account.png", "ui-settings.png"}
-    assert not any(Path(name).name in screenshot_names for name in wheel_names)
+    readme_images = {
+        "ui-accounts.png",
+        "ui-add-account.png",
+        "ui-settings.png",
+        "brand-mark-light.png",
+        "brand-mark-dark.png",
+    }
+    assert not any(Path(name).name in readme_images for name in wheel_names)
     assert not list(source.rglob("__pycache__"))
     assert not list(source.rglob("*.pyc"))
     blockers = tmp_path / "blockers"
@@ -475,6 +493,11 @@ def test_one_pipeline_gates_latest_on_exact_native_image_checks() -> None:
     assert not (REPOSITORY / "Dockerfile.remote").exists()
     assert not (REPOSITORY / "deploy/lighthouse-compose.yaml").exists()
     assert _workflow_job_runs(main, "documentation") == ["make docs-test"]
+    steps = _workflow_steps(main, "documentation")
+    setup_node = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+    node = next(i for i, step in enumerate(steps) if step.get("uses") == setup_node)
+    assert "docs/package-lock.json" in steps[node]["with"]["cache-dependency-path"]  # type: ignore[index]
+    assert node < next(i for i, step in enumerate(steps) if step.get("run") == "make docs-test")
     assert _workflow_job_runs(main, "artifacts") == ["make build", "make verify-dist"]
     supported = ["3.11", "3.12", "3.13", "3.14", "3.15"]
     classifiers = tomllib.loads((REPOSITORY / "pyproject.toml").read_text(encoding="utf-8"))["project"]["classifiers"]
@@ -511,6 +534,7 @@ def test_one_pipeline_gates_latest_on_exact_native_image_checks() -> None:
         "tests-and-type-check",
         "oauth-tests",
         "image",
+        "macos-attachment-sources",
     }
     assert publish["concurrency"] == {"group": "email-mcp-latest", "cancel-in-progress": False}
     assert publish["permissions"] == {"contents": "read", "packages": "write"}

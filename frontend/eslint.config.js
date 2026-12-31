@@ -35,8 +35,8 @@ export default tseslint.config(
     rules: { 'react-hooks/set-state-in-effect': 'off' },
   },
   {
-    // StatusPanel passes its load callback to a render prop, which does not call it during render.
-    files: ['src/components/StatusPanel.tsx'],
+    // StatusPanel and ItemEditor pass callbacks to a render prop, which does not call them during render.
+    files: ['src/components/StatusPanel.tsx', 'src/components/ItemEditor.tsx'],
     rules: { 'react-hooks/refs': 'off' },
   },
   {

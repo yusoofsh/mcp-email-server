@@ -1,6 +1,6 @@
 <!-- mcp-name: io.github.Wh1isper/mcp-email-server -->
 
-# Private Email MCP
+# <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Wh1isper/mcp-email-server/main/.github/assets/brand-mark-dark.png"><img src="https://raw.githubusercontent.com/Wh1isper/mcp-email-server/main/.github/assets/brand-mark-light.png" width="40" height="40" alt="" align="absmiddle"></picture> Private Email MCP
 
 One self-hosted email MCP deployment: the original Python IMAP/SMTP engine behind
 FastMCP OAuth, with a local username/password stored as an Argon2id hash.

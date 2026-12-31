@@ -52,7 +52,23 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-python-env
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
       - run: make docs-test
+
+  macos-attachment-sources:
+    name: Native macOS attachment source security
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - run: uv run pytest -q tests/test_attachment_sources.py
 
   artifacts:
     name: Exact wheel and sdist verification
@@ -340,6 +356,7 @@ jobs:
         tests-and-type-check,
         oauth-tests,
         image,
+        macos-attachment-sources,
       ]
     if: github.repository == 'yusoofsh/mcp-email-server' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04

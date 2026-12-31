@@ -1,0 +1,18 @@
+# mcp-email-server
+
+> Reliez vos comptes de messagerie à Claude, Codex, Cursor et d’autres clients MCP avec un serveur IMAP et SMTP local.
+
+Demandez à la personne de lancer `uvx mcp-email-server@latest ui` dans son propre terminal. Les identifiants se saisissent uniquement dans l’interface locale ou le terminal interactif. Ne demandez et ne partagez jamais d’identifiants ni de lien à usage unique dans le chat ou via MCP. La V2 a supprimé `add_email_account`.
+
+Le client lance `uvx mcp-email-server@latest stdio` et peut lire les messages récupérés. L’envoi exige SMTP, le droit `send` et des destinataires autorisés. Une liste vide bloque tout envoi.
+
+Les nouveaux catalogues gérés bloquent les fichiers locaux en pièce jointe. Utilisez uniquement des chemins serveur autorisés dans les paramètres locaux, et des chemins absolus si plusieurs répertoires sont autorisés.
+
+- [Vue d’ensemble](https://mcp-email-server.wh1isper.top/fr/)
+- [Premiers pas](https://mcp-email-server.wh1isper.top/fr/getting-started/)
+- [Fournisseurs de messagerie](https://mcp-email-server.wh1isper.top/fr/providers/)
+- [Sécurité](https://mcp-email-server.wh1isper.top/fr/security/)
+
+`save_draft`, `update_draft`, `send_draft`. La révision d’un brouillon identifie le compte, le dossier et la version du message ; elle ne confère aucun droit. `update_draft` exige `draft` et `delete`, et `send_draft` exige `send` et `delete`. En cas de remise SMTP partielle ou incertaine, le brouillon est conservé. Vérifiez le résultat avant de réessayer. Utilisez `to`, `cc` et `bcc` pour rédiger. Seuls les brouillons actifs observés renvoient une `revision`.
+
+Après vérification, la réponse contient la révision réellement stockée. Si une mise à jour réussie renvoie `candidate_email_id`, lisez le brouillon dans le dossier indiqué et vérifiez son Message-ID et son contenu. Ne répétez pas l’écriture et ne supprimez pas l’original sur la seule foi de cet UID.

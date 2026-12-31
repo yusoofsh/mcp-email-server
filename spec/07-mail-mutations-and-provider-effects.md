@@ -136,17 +136,125 @@ current account/destination authority before APPEND. Return the same APPEND
 success, assigned-UID/unknown-placement, and ambiguity semantics as the shared
 append implementation. No operation journal or approval token is required.
 
+After acknowledged APPEND, `save_draft` keeps the assigned UID if the response
+supplies one valid unambiguous `APPENDUID` and it does not contradict a known
+SELECT UIDVALIDITY. With a matching observed epoch it tries a size-bounded
+`BODY.PEEK[]` read in the same session, respecting incoming sender restrictions.
+Return a usable revision only from actual stored bytes after identity and
+integrity verification below. A failed, blocked, or timed-out post-write
+observation does not undo an acknowledged write. If no revision is available,
+read the assigned UID before editing; without a UID, match the `message_id` in
+the resolved mailbox and confirm it by reading. Never repeat the acknowledged
+write to obtain this evidence. General APPEND and automatic Sent-copy saves do
+not perform this draft verification.
+
+## Revise and Submit Drafts
+
+`update_draft` requires `draft` and `delete`; `send_draft` requires `send` and
+`delete`. Neither accepts a mailbox or flags. Resolve Drafts as for `save_draft`.
+Check incoming sender authority, the account and mailbox, SELECT UIDVALIDITY,
+UID, live draft flag and exact raw digest (spec 06). Mismatch is a conflict.
+Never replay an uncertain effect. Reject overlapping lifecycle operations for
+the same account and UID within a server process. External clients and other
+server processes do not share this lock; IMAP does not provide a conditional
+compare-and-swap across the verification and mutation commands.
+
+`update_draft` patches an identified plain, HTML, alternative, or related body,
+including those wrapped in mixed attachments. Keep unchanged inline CID parts,
+attachments, threading, and custom headers. Reject signed/encrypted or
+malformed MIME, ambiguous editable leaves, and oversize documents before writing.
+Require both body variants when editing an existing alternative; use
+`clear_html` for explicit plain-text conversion. HTML-only drafts also require
+explicit conversion for a plain-text-only edit; adding HTML to a plain-text
+draft requires an explicit plain-text alternative. Do not silently remove
+related inline parts. Do not suggest `clear_html` as a remedy when inline media
+prevents conversion; direct the caller to edit both body variants. Match removal
+IDs to the original outer attachment list.
+Require an effective edit, refresh Date, and rotate Message-ID in the original
+sender's domain. Apply outbound sender and recipient policy to the entire
+result, including preserved headers.
+
+Refresh both grants, destination, identity and compose policy before writing.
+Prefer synchronizing `UID REPLACE` when advertised (including the RFC 6855
+literal form when necessary). An uncertain REPLACE never falls back to APPEND.
+Without REPLACE require UIDPLUS before writing. APPEND once with `\Draft`.
+An acknowledged APPEND may provide one positive, unambiguous UID in its tagged
+`APPENDUID` response, different from the original and belonging to the selected
+UIDVALIDITY.
+If the response contains no mapping, a unique UID SEARCH by Message-ID may
+locate an exact-byte replacement; malformed, conflicting or out-of-epoch
+mappings do not fall back to SEARCH. Verify incoming sender access and fetch the
+same UID, a live `\Draft` without `\Deleted`, and exactly one Message-ID
+matching the generated one. Bound the read and distinguish identity from
+integrity. Exact submitted wire bytes establish integrity. A direct mapping
+may additionally establish integrity with precisely one of these changes:
+
+- A valid top-level multipart wire message gains exactly `CRLFCRLF` at the end,
+  retaining every submitted byte including any existing epilogue.
+- On `imap.qq.com`, one valid single-line `X-QQ-mid` is prepended and the
+  original first header line, the only `X-QQ-mid`, is renamed to `X-BQ-mid`.
+  Both lines must fit the 998-octet limit. The old value and all other bytes,
+  including any previous `X-BQ-mid` fields, stay unchanged. For
+  `save_draft` only, the new header may be present without a previous
+  `X-QQ-mid` to rename.
+
+Return the revision of the actual stored literal (spec 06). A known UID with
+verified identity but unverified integrity on the direct APPEND update path is
+only a `candidate_email_id`; no cleanup follows. REPLACE success is independent
+of read-back verification, and missing revision requires a fresh read.
+Reopen fresh deletion/destination authority only for an integrity-verified
+APPEND update, reselect and repeat the original exact revision check. Use only
+UID STORE `\Deleted` and UID EXPUNGE for the original UID, then confirm absence.
+A candidate UID is never a deletion target or evidence that authorizes cleanup.
+Leave the original untouched if a new copy or original revision cannot be
+verified. Invalidate the draft
+projection for known or uncertain writes/cleanup. Pre-effect permission denials
+state the required grants and that no changes were made (or nothing was sent).
+A stale revision identifies the original UID and directs the caller to list,
+re-read, and merge the current draft rather than blindly retry.
+
+`send_draft` submits the verified MIME unchanged except that Bcc is removed from
+SMTP DATA and retained in the envelope and independent Sent copy. Check all
+addresses and SMTPUTF8/8BITMIME before MAIL FROM. Use the normal SMTP/Sent-copy
+evidence model; an ambiguous delivery does not report a message identifier and
+never triggers cleanup. Retain a partially delivered draft and signal
+reconciliation to prevent blindly resending to accepted recipients. Only after
+SMTP has accepted the message for all recipients, recheck deletion authority and the
+original revision, then perform the same UID-scoped draft cleanup. Failure of a
+Sent copy or cleanup never rewrites the confirmed SMTP result. SMTP acceptance
+does not prove remote inbox delivery. The independent Sent-copy receipt returns
+its assigned UID only if observed in `APPENDUID`.
+
+## Local Attachment Input
+
+Spec 04 governs local-source authorization. Apply it only to new local files in
+`send_email`, `save_to_mailbox`, `save_draft`, and `update_draft`, for every
+transport. No-file operations, copied MIME, forward, and send-from-draft remain
+independent. Verify current grants, capability, and effective sender/recipient
+policy before inspecting local files. A draft update may first read the
+verified original to derive addresses. Recheck relevant policy before the
+independent remote write; rejection has no compose write effect and does not
+reveal path existence, file contents, or absolute paths.
+
+Resolve a path against the applicable server root before opening it. Walk the
+complete path without following symlinks or reparse points; never fall back to
+unchecked path operations. POSIX pins each directory and verifies the opened
+single-link regular file. macOS standard `/tmp` and `/var` aliases are mapped
+to their system locations without following arbitrary symlinks. Windows keeps
+validated local fixed NTFS ancestor handles pinned and rejects remote, device,
+alternate stream, volume-root, and reparse paths. Verify type, identity and
+size at the opened file; read bounded bytes from that same handle. Compose
+from the already loaded bytes, not a reopened pathname. The application keeps
+its attachment count, path length, per-file, aggregate, and message limits.
+
 ## Save or Append
 
 `save_to_mailbox` requires `append`, even when its destination happens to be a
 draft mailbox. Saving a message to a mailbox is an IMAP APPEND effect. The request bounds
 headers, recipients, subject, body, encoded message bytes, attachments, and
 destination. File attachments preserve their inferred MIME main type and subtype
-rather than being coerced into `application/*`. Caller-supplied attachment paths,
-here and for SMTP submission, are validated syntactically with the rest of the
-request, but no filesystem access to them (size preflight or read) happens until
-account resolution, send capability where applicable, and recipient policy have
-accepted the request against the opened authority snapshot. APPEND flags accept system flags
+rather than being coerced into `application/*`. Local attachment input follows the authorization and filesystem boundary above.
+APPEND flags accept system flags
 and provider keywords only when each is one complete IMAP atom; legal keyword
 forms such as `$Forwarded`, dotted names, and leading digits are not narrowed by
 a local identifier grammar, while controls and protocol specials are rejected.
@@ -454,6 +562,10 @@ results may include only reviewed fixed delivery-detail tags such as
 target. Unrecognized detail is omitted. Raw provider responses,
 message content, credentials, stack traces, and uncontrolled local paths do not
 enter public errors.
+
+Composition accepts `body`, `html_body`, or both for an explicitly synchronized
+`multipart/alternative`. The three compose tools accept `reply_to`. The MCP
+response schemas and removed `html` switch are owned by spec 10.
 
 ## Acceptance Criteria
 
