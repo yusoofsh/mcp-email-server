@@ -263,16 +263,29 @@ def test_consent_deny(app):
     assert "location" not in response.headers
 
 
-def test_consent_redirect_is_not_blocked_by_form_action(app):
-    """A browser checks the redirects of a form submission against `form-action`.
+def test_consent_page_form_action_names_the_client_callback(app):
+    """The page that submits the consent form must allow the client's callback.
 
-    Chrome cancelled the consent POST's redirect to the client callback while the
-    redirect carried `form-action 'self'`, so the client never received the code.
+    A browser checks the submission's redirects against that page's `form-action`,
+    so `'self'` alone refused the code-bearing redirect to the callback (Chrome:
+    ERR_ABORTED) and the client never received its code. The boundary appends its
+    own policy to every response, so the page's policy has to be the only one.
     """
     client, _ = app
     location = begin(client, register(client)).headers["location"]
     page = client.get(location)
-    assert "form-action 'self'" in page.headers["content-security-policy"]
+    assert page.status_code == 200
+    policies = page.headers.get_list("content-security-policy")
+    assert len(policies) == 1, policies
+    assert "form-action 'self' https://chatgpt.com;" in policies[0]
+    assert "default-src 'none'" in policies[0]
+
+
+def test_consent_redirect_is_not_blocked_by_form_action(app):
+    """The code-bearing redirect carries no `form-action` of its own."""
+    client, _ = app
+    location = begin(client, register(client)).headers["location"]
+    page = client.get(location)
     csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
     ticket = parse_qs(urlsplit(location).query)["ticket"][0]
     response = client.post(

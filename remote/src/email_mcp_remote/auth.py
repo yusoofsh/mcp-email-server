@@ -77,6 +77,20 @@ def _redirect_matches_registered(uri: str, registered_uris: list[AnyUrl] | None)
     )
 
 
+def _consent_form_action(redirect_uri: str) -> str:
+    """`form-action` sources for the consent page.
+
+    The browser checks the consent POST's redirects against the policy of the page
+    that submitted the form, so the page has to name the client's callback origin:
+    with `'self'` alone Chrome refuses the code-bearing redirect (ERR_ABORTED) and
+    the client never receives its code.
+    """
+    parts = urlsplit(redirect_uri)
+    if parts.scheme in {"http", "https"} and parts.netloc:
+        return f"'self' {parts.scheme}://{parts.netloc}"
+    return "'self'"
+
+
 class RegisteredOAuthClient(OAuthClientInformationFull):
     """Apply RFC 8252 loopback port matching to this SDK's exact-match default."""
 
@@ -216,7 +230,15 @@ including sending mail and returning attachments, subject to your email policies
 {credentials}
 <button name="decision" value="approve">{approve_label}</button>
 <button name="decision" value="deny" formnovalidate>Deny</button></form></html>"""
-        return HTMLResponse(body, headers=NO_STORE)
+        headers = {
+            **NO_STORE,
+            "Content-Security-Policy": (
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                f"form-action {_consent_form_action(pending['params']['redirect_uri'])}; "
+                "frame-ancestors 'none'; base-uri 'none'"
+            ),
+        }
+        return HTMLResponse(body, headers=headers)
 
     async def login_get(self, request: Request):
         ticket = request.query_params.get("ticket", "")

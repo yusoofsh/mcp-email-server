@@ -35,12 +35,12 @@ def client_ip(peer: str, headers: Any, trusted_proxy_ips: tuple[str, ...], heade
 
 
 def content_security_policy(path: str, status: int) -> bytes:
-    """The policy for one response.
+    """The default policy for one response, used when a response sets none.
 
-    A browser checks a form submission's redirects against `form-action` as well,
-    so a consent POST that hands the OAuth code to the client's callback cannot
-    carry `form-action 'self'`: Chrome cancels the cross-origin navigation and the
-    client never receives the code. That redirect carries no body.
+    The consent POST answers with a redirect to the client's callback and no body.
+    The policy that governs where that form submission may go is the consent page's
+    own (`auth._page`); leaving `form-action` off the redirect keeps the two
+    consistent.
     """
     directives = ["default-src 'none'", "style-src 'unsafe-inline'"]
     if not (path == "/login" and 300 <= status < 400):
@@ -200,15 +200,22 @@ class Boundary:
                         ],
                     }
                 response_headers = list(message.get("headers", []))
+                # A response that names its own policy keeps it: the consent page
+                # allows the client's callback origin in `form-action`, and a second,
+                # stricter header here would be enforced alongside it, blocking the
+                # very redirect the page was widened for.
+                if not any(k.lower() == b"content-security-policy" for k, _ in response_headers):
+                    response_headers.append(
+                        (
+                            b"content-security-policy",
+                            content_security_policy(path, message.get("status", 0)),
+                        )
+                    )
                 response_headers.extend(
                     [
                         (b"x-content-type-options", b"nosniff"),
                         (b"referrer-policy", b"no-referrer"),
                         (b"x-frame-options", b"DENY"),
-                        (
-                            b"content-security-policy",
-                            content_security_policy(path, message.get("status", 0)),
-                        ),
                     ]
                 )
                 message = {**message, "headers": response_headers}
