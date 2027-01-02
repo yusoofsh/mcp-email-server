@@ -34,6 +34,21 @@ def client_ip(peer: str, headers: Any, trusted_proxy_ips: tuple[str, ...], heade
         return peer
 
 
+def content_security_policy(path: str, status: int) -> bytes:
+    """The policy for one response.
+
+    A browser checks a form submission's redirects against `form-action` as well,
+    so a consent POST that hands the OAuth code to the client's callback cannot
+    carry `form-action 'self'`: Chrome cancels the cross-origin navigation and the
+    client never receives the code. That redirect carries no body.
+    """
+    directives = ["default-src 'none'", "style-src 'unsafe-inline'"]
+    if not (path == "/login" and 300 <= status < 400):
+        directives.append("form-action 'self'")
+    directives.extend(["frame-ancestors 'none'", "base-uri 'none'"])
+    return "; ".join(directives).encode("ascii")
+
+
 class Boundary:
     def __init__(self, app, settings: Settings, store: Store):
         self.app, self.settings, self.store = app, settings, store
@@ -192,7 +207,7 @@ class Boundary:
                         (b"x-frame-options", b"DENY"),
                         (
                             b"content-security-policy",
-                            b"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+                            content_security_policy(path, message.get("status", 0)),
                         ),
                     ]
                 )
