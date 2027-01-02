@@ -162,7 +162,8 @@ Windows is a first-class runtime target. Keep Win32 filesystem details behind
 platform-neutral. Changes to bootstrap/catalog storage, SQLite WAL/SHM,
 attachments, large-result spill, locks, replacement, or cleanup must add the
 applicable native cases to `tests/test_windows_security.py`. The
-`windows-latest` job runs these on real local NTFS. Mocks alone do not satisfy
+`windows-latest` job runs these on real local NTFS when the repository variable
+`DESKTOP_CI` is `true`; it is off by default. Mocks alone do not satisfy
 junction/symlink, DACL/owner, lock, concurrent replacement, crash-cleanup, or
 atomic-write coverage. Do not add a weaker path-only fallback for Windows;
 UNC/network/device/alternate-stream and non-NTFS storage remain explicit
