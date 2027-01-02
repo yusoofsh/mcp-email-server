@@ -402,7 +402,9 @@ Before delivery, all of the following pass from a clean checkout:
     stale cleanup, managed/keyring/stdio/UI/attachment/spill flows, and early
     rejection of unsupported path/filesystem classes; junction coverage must not
     depend on Developer Mode, while unavailable symlink privilege is reported
-    distinctly rather than silently converting all reparse coverage to mocks;
+    distinctly rather than silently converting all reparse coverage to mocks.
+    This job and the macOS attachment job run only when the repository variable
+    `DESKTOP_CI` is `true`, and a skipped one does not block `latest`;
 15. restricted container-context and runtime-content checks, native image build,
     exact release-version identity, raw stdio initialization/catalog smoke, and
     Linux `amd64`/`arm64` publication from the same stamped release commit;
