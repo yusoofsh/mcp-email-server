@@ -263,6 +263,36 @@ def test_consent_deny(app):
     assert "location" not in response.headers
 
 
+def test_consent_redirect_is_not_blocked_by_form_action(app):
+    """A browser checks the redirects of a form submission against `form-action`.
+
+    Chrome cancelled the consent POST's redirect to the client callback while the
+    redirect carried `form-action 'self'`, so the client never received the code.
+    """
+    client, _ = app
+    location = begin(client, register(client)).headers["location"]
+    page = client.get(location)
+    assert "form-action 'self'" in page.headers["content-security-policy"]
+    csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+    ticket = parse_qs(urlsplit(location).query)["ticket"][0]
+    response = client.post(
+        "/login",
+        data={
+            "ticket": ticket,
+            "csrf": csrf,
+            "decision": "approve",
+            "username": "operator",
+            "password": PASSWORD,
+        },
+        headers={"origin": BASE},
+    )
+    assert response.status_code == 303, response.text
+    assert response.headers["location"].startswith(CALLBACK)
+    policy = response.headers["content-security-policy"]
+    assert "form-action" not in policy
+    assert "default-src 'none'" in policy
+
+
 def test_browser_binding(app):
     client, _ = app
     form = form_for(client, register(client))
